@@ -1,14 +1,34 @@
 import React, { useState } from 'react';
-import { ChevronLeft, Code2, FileCode2, PanelBottomClose, Play, Pause, RotateCcw, Terminal, X } from 'lucide-react';
-import type { BackendFlowOption, EdgeKind, NodeId } from '../data/backendFlows';
+import {
+  Activity,
+  ChevronLeft,
+  Code2,
+  Cpu,
+  Database,
+  FileCode2,
+  HardDrive,
+  Laptop,
+  Layers,
+  Lock,
+  PanelBottomClose,
+  Pause,
+  Play,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  Terminal,
+  X,
+  Zap,
+} from 'lucide-react';
+import { SPEED_OPTIONS, type BackendFlowOption, type EdgeKind, type NodeId, type SpeedMultiplier } from '../data/backendFlows';
 import type { ExecutionResult } from './OverviewPanel';
 
 interface PacketStreamTableProps {
   flow: BackendFlowOption;
   currentStepIndex: number;
   isPlaying: boolean;
-  speedMultiplier: 0.5 | 1 | 2;
-  onChangeSpeed: (s: 0.5 | 1 | 2) => void;
+  speedMultiplier: SpeedMultiplier;
+  onChangeSpeed: (s: SpeedMultiplier) => void;
   onPlay: () => void;
   onStepBack: () => void;
   onStepForward: () => void;
@@ -23,6 +43,19 @@ interface PacketStreamTableProps {
   executionResult: ExecutionResult | null;
   darkMode: boolean;
 }
+
+const NODE_ICONS: Record<NodeId, React.ComponentType<{ className?: string }>> = {
+  frontend: Laptop,
+  gateway: ShieldCheck,
+  security: Lock,
+  controller: Server,
+  service: Cpu,
+  intermodule: Layers,
+  repository: HardDrive,
+  postgres: Database,
+  redis: Zap,
+  kafka: Activity,
+};
 
 const NODE_DISPLAY: Record<NodeId, string> = {
   frontend: 'Frontend (5173)',
@@ -81,6 +114,8 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
       ...step,
       idx,
       timeSec: (cumulativeMs / 1000).toFixed(3) + 's',
+      sourceNode: prevNode,
+      targetNode: kind === 'response' ? ('frontend' as NodeId) : step.nodeId,
       source: idx === 0 ? 'Browser Client' : NODE_DISPLAY[prevNode],
       target: kind === 'response' ? 'Browser Client' : NODE_DISPLAY[step.nodeId],
       kind,
@@ -101,8 +136,9 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
         }`}
       >
         <div className="flex flex-wrap items-center gap-3">
-          <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#154296] dark:text-blue-400">
-            Luồng Gói Tin &amp; Thực Thi
+          <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#154296] dark:text-blue-400 flex items-center gap-1.5">
+            <Activity className="h-3.5 w-3.5 shrink-0" />
+            <span>Luồng Gói Tin &amp; Thực Thi</span>
           </h3>
           <div className="hidden sm:flex items-center gap-3 text-[11px] font-medium text-slate-500">
             {Object.entries(KIND_BADGE).map(([k, cfg]) => (
@@ -118,12 +154,15 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
         <div className="flex items-center gap-1.5">
           <select
             value={speedMultiplier}
-            onChange={(e) => onChangeSpeed(Number(e.target.value) as 0.5 | 1 | 2)}
+            onChange={(e) => onChangeSpeed(Number(e.target.value) as SpeedMultiplier)}
             className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-mono font-bold cursor-pointer"
+            title="Chọn tốc độ chạy mô phỏng"
           >
-            <option value={0.5}>0.5x</option>
-            <option value={1}>1x</option>
-            <option value={2}>2x</option>
+            {SPEED_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
           </select>
 
           <button
@@ -225,8 +264,22 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
                     </span>
                   </td>
                   <td className="py-1.5 px-3 text-slate-500">{r.timeSec}</td>
-                  <td className="py-1.5 px-3 truncate">{r.source}</td>
-                  <td className="py-1.5 px-3 truncate font-semibold">{r.target}</td>
+                  <td className="py-1.5 px-3 truncate">
+                    <span className="inline-flex items-center gap-1.5">
+                      {React.createElement(NODE_ICONS[r.sourceNode], {
+                        className: 'h-3 w-3 text-slate-400 shrink-0',
+                      })}
+                      <span>{r.source}</span>
+                    </span>
+                  </td>
+                  <td className="py-1.5 px-3 truncate font-semibold">
+                    <span className="inline-flex items-center gap-1.5">
+                      {React.createElement(NODE_ICONS[r.targetNode], {
+                        className: 'h-3 w-3 text-[#154296] dark:text-blue-400 shrink-0',
+                      })}
+                      <span>{r.target}</span>
+                    </span>
+                  </td>
                   <td className="py-1.5 px-3 text-[#154296] dark:text-blue-400 truncate max-w-[180px]">
                     {r.filePath.split('/').pop()}
                   </td>

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Box,
   Maximize2,
   Menu,
   Minimize2,
@@ -9,13 +8,14 @@ import {
   PanelLeft,
   PanelRight,
   Search,
+  ServerCog,
   Sun,
   UserCheck,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { apiClient, extractErrorPayload } from './api/client';
-import { BACKEND_MODULES, type BackendFlowOption, type NodeId } from './data/backendFlows';
+import { BASE_URL, apiClient, extractErrorPayload } from './api/client';
+import { BACKEND_MODULES, type BackendFlowOption, type NodeId, type SpeedMultiplier } from './data/backendFlows';
 import { SidebarMenu } from './components/SidebarMenu';
 import { TopologyDiagram } from './components/TopologyDiagram';
 import { OverviewPanel, type ExecutionResult } from './components/OverviewPanel';
@@ -151,7 +151,7 @@ export function App() {
   // Playback & Diagram State
   const [currentStepIndex, setCurrentStepIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [speedMultiplier, setSpeedMultiplier] = useState<0.5 | 1 | 2>(1);
+  const [speedMultiplier, setSpeedMultiplier] = useState<SpeedMultiplier>(1);
   const [selectedNodeId, setSelectedNodeId] = useState<NodeId | null>('frontend');
   const [executionStatus, setExecutionStatus] = useState<'idle' | 'running' | 'success' | 'error'>('idle');
   const [executionResult, setExecutionResult] = useState<ExecutionResult | null>(null);
@@ -309,10 +309,19 @@ export function App() {
         headers['Idempotency-Key'] = idempotencyKey;
       }
 
+      const isGatewayEndpoint = resolvedUrl.startsWith('/gateway');
+      const requestUrl = isGatewayEndpoint
+        ? resolvedUrl
+        : resolvedUrl.replace(/^\/api\/v1/, '') || '/';
+      const gatewayOriginBase = isGatewayEndpoint
+        ? BASE_URL.replace(/\/api\/v1$/, '') || undefined
+        : undefined;
+
       livePromise = apiClient
         .request({
+          ...(gatewayOriginBase !== undefined ? { baseURL: gatewayOriginBase } : {}),
           method: selectedFlow.method,
-          url: resolvedUrl,
+          url: requestUrl,
           data: parsedBody,
           headers,
         })
@@ -452,10 +461,10 @@ export function App() {
             <Menu className="h-4 w-4" />
           </button>
 
-          {/* Brand matching Protocol Explorer corner-bracket cube logo */}
+          {/* Brand matching Protocol Explorer corner-bracket backend server logo */}
           <div className="flex items-center gap-2.5">
             <div className="h-9 w-9 rounded border border-blue-200 bg-blue-50 text-[#154296] flex items-center justify-center relative">
-              <Box className="h-5 w-5" />
+              <ServerCog className="h-5 w-5" />
             </div>
             <div>
               <div className="text-sm font-black italic tracking-wide text-[#154296] dark:text-blue-400 leading-none">
@@ -684,6 +693,12 @@ export function App() {
                 }
                 idempotencyKey={idempotencyKey}
                 onExecute={handleRunFlow}
+                isPlaying={isPlaying}
+                speedMultiplier={speedMultiplier}
+                onChangeSpeed={setSpeedMultiplier}
+                onStepBack={handleStepBack}
+                onStepForward={handleStepForward}
+                onReset={handleReset}
                 darkMode={darkMode}
                 showSidebar={showSidebar}
                 onOpenSidebar={() => setShowSidebar(true)}

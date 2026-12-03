@@ -1,6 +1,30 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, PanelLeftClose, X } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  CreditCard,
+  FileCheck2,
+  Layers,
+  PanelLeftClose,
+  Server,
+  ShieldCheck,
+  UserCheck,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
 import type { BackendFlowOption, BackendModuleGroup } from '../data/backendFlows';
+
+const MODULE_ICONS: Record<BackendFlowOption['moduleId'], React.ComponentType<{ className?: string }>> = {
+  architecture: Layers,
+  auth: ShieldCheck,
+  customer: UserCheck,
+  account: Wallet,
+  transaction: ArrowLeftRight,
+  payment: CreditCard,
+  audit_reconcile: FileCheck2,
+};
 
 interface SidebarMenuProps {
   modules: BackendModuleGroup[];
@@ -32,6 +56,7 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
   darkMode,
 }) => {
   const [category, setCategory] = useState<FilterCategory>('ALL');
+  const [expandedFlowId, setExpandedFlowId] = useState<string | null>(selectedFlow.id);
 
   const allFlows = useMemo(() => {
     return modules.flatMap((m) =>
@@ -82,8 +107,9 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
           darkMode ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-slate-50/70'
         }`}
       >
-        <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#154296] dark:text-blue-400">
-          Các Luồng Backend
+        <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#154296] dark:text-blue-400 flex items-center gap-1.5">
+          <Server className="h-3.5 w-3.5 shrink-0" />
+          <span>Các Luồng Backend</span>
         </h2>
         <div className="flex items-center gap-1">
           {onCollapse && (
@@ -110,14 +136,15 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
       <div className={`px-2 py-2 border-b flex flex-wrap gap-1 ${darkMode ? 'border-slate-800' : 'border-slate-200'}`}>
         {(
           [
-            { id: 'ALL', label: 'TẤT CẢ', count: counts.ALL },
-            { id: 'CORE', label: 'AUTH/GW', count: counts.CORE },
-            { id: 'ACCOUNT', label: 'CIF/TK', count: counts.ACCOUNT },
-            { id: 'TXN_PAY', label: 'GD/PAY', count: counts.TXN_PAY },
-            { id: 'AUDIT', label: 'AUDIT', count: counts.AUDIT },
+            { id: 'ALL', label: 'TẤT CẢ', count: counts.ALL, Icon: Layers },
+            { id: 'CORE', label: 'AUTH/GW', count: counts.CORE, Icon: ShieldCheck },
+            { id: 'ACCOUNT', label: 'CIF/TK', count: counts.ACCOUNT, Icon: Users },
+            { id: 'TXN_PAY', label: 'GD/PAY', count: counts.TXN_PAY, Icon: ArrowLeftRight },
+            { id: 'AUDIT', label: 'AUDIT', count: counts.AUDIT, Icon: FileCheck2 },
           ] as const
         ).map((tab) => {
           const active = category === tab.id;
+          const TabIcon = tab.Icon;
           return (
             <button
               key={tab.id}
@@ -131,6 +158,7 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
               }`}
             >
+              <TabIcon className="h-3 w-3 shrink-0" />
               <span>{tab.label}</span>
               <span
                 className={`px-1 rounded text-[9px] font-mono ${
@@ -148,6 +176,8 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
       <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {visibleFlows.map((flow) => {
           const isSelected = flow.id === selectedFlow.id;
+          const isExpanded = expandedFlowId === flow.id;
+          const FlowIcon = MODULE_ICONS[flow.moduleId];
           return (
             <div
               key={flow.id}
@@ -161,21 +191,25 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
                   : 'border-slate-200 bg-white hover:border-blue-300'
               }`}
             >
-              {/* Option Header */}
+              {/* Option Header (Click active tab toggles expand/collapse) */}
               <button
                 type="button"
                 onClick={() => {
-                  onSelectFlow(flow);
-                  onCloseMobile();
+                  if (isSelected) {
+                    setExpandedFlowId((prev) => (prev === flow.id ? null : flow.id));
+                  } else {
+                    onSelectFlow(flow);
+                    setExpandedFlowId(flow.id);
+                    onCloseMobile();
+                  }
                 }}
                 className="w-full px-2.5 py-2 flex items-start justify-between gap-2 text-left cursor-pointer"
+                title={isExpanded ? 'Nhấn để đóng danh sách bước' : 'Nhấn để mở danh sách bước'}
               >
                 <div className="flex items-start gap-2 min-w-0">
-                  <span
-                    className={`mt-1 h-2.5 w-2.5 rounded-full border shrink-0 ${
-                      isSelected
-                        ? 'border-rose-500 bg-rose-500/20 ring-2 ring-rose-200'
-                        : 'border-slate-300'
+                  <FlowIcon
+                    className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                      isSelected ? 'text-rose-500' : 'text-[#154296] dark:text-blue-400'
                     }`}
                   />
                   <div className="min-w-0">
@@ -198,15 +232,15 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
                     </div>
                   </div>
                 </div>
-                {isSelected ? (
+                {isExpanded ? (
                   <ChevronDown className="h-3.5 w-3.5 text-rose-500 shrink-0 mt-1" />
                 ) : (
                   <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0 mt-1" />
                 )}
               </button>
 
-              {/* Inline Expanded Steps inside Selected Flow (exact match to HTTP steps 1..5 in screenshot!) */}
-              {isSelected && (
+              {/* Inline Expanded Steps inside Selected Flow */}
+              {isExpanded && (
                 <div className={`px-2.5 pb-2.5 pt-1 space-y-1.5 border-t ${darkMode ? 'border-slate-800' : 'border-rose-100'}`}>
                   {flow.steps.map((step, idx) => {
                     const isStepActive = idx === currentStepIndex;

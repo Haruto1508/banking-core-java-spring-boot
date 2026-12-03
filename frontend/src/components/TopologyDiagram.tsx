@@ -1,31 +1,60 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Code2,
+  Cpu,
   Crosshair,
   Database,
   FileCode2,
+  FileJson2,
+  Fullscreen,
   GitCommitHorizontal,
+  GripHorizontal,
+  HardDrive,
+  Laptop,
+  Layers,
+  Lock,
   Maximize2,
   Minimize2,
   Move,
   Network,
+  Pause,
+  Play,
+  RotateCcw,
   Send,
+  Server,
+  ServerCog,
+  ShieldCheck,
   Terminal,
+  Workflow,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { BackendFlowOption, EdgeId, EdgeKind, FlowStep, NodeId } from '../data/backendFlows';
+import { SPEED_OPTIONS, type BackendFlowOption, type EdgeKind, type FlowStep, type SpeedMultiplier } from '../data/backendFlows';
+import {
+  DIAGRAM_CANVAS_H,
+  DIAGRAM_CANVAS_W,
+  NODE_CENTER_META,
+  buildTopologyForFlow,
+  getDiagramNodeInfo,
+  resolveVisualNodeForStep,
+  type DiagramEdgeConfig,
+  type DiagramNodeConfig,
+  type DiagramNodeId,
+  type FlowTopologySpec,
+} from '../data/flowTopologies';
 import type { ExecutionResult } from './OverviewPanel';
 
 interface TopologyDiagramProps {
   flow: BackendFlowOption;
   currentStepIndex: number;
-  selectedNodeId: NodeId | null;
-  onSelectNode: (nodeId: NodeId) => void;
+  selectedNodeId: BackendFlowOption['steps'][number]['nodeId'] | null;
+  onSelectNode: (nodeId: BackendFlowOption['steps'][number]['nodeId']) => void;
   onJumpToStep: (idx: number) => void;
   executionStatus: 'idle' | 'running' | 'success' | 'error';
   executionResult: ExecutionResult | null;
@@ -34,6 +63,12 @@ interface TopologyDiagramProps {
   authHeaderPreview: string;
   idempotencyKey: string;
   onExecute: () => void;
+  isPlaying: boolean;
+  speedMultiplier: SpeedMultiplier;
+  onChangeSpeed: (s: SpeedMultiplier) => void;
+  onStepBack: () => void;
+  onStepForward: () => void;
+  onReset: () => void;
   darkMode: boolean;
   showSidebar: boolean;
   onOpenSidebar: () => void;
@@ -45,51 +80,6 @@ interface TopologyDiagramProps {
   onToggleFocusMode: () => void;
 }
 
-const W = 920;
-const H = 430;
-
-type IsoStationId = 'client' | 'gateway' | 'core' | 'intermodule' | 'postgres' | 'asyncCloud';
-
-const NODE_TO_STATION: Record<NodeId, IsoStationId> = {
-  frontend: 'client',
-  gateway: 'gateway',
-  security: 'gateway',
-  controller: 'core',
-  service: 'core',
-  repository: 'core',
-  intermodule: 'intermodule',
-  postgres: 'postgres',
-  redis: 'asyncCloud',
-  kafka: 'asyncCloud',
-};
-
-const STATION_TO_DEFAULT_NODE: Record<IsoStationId, NodeId> = {
-  client: 'frontend',
-  gateway: 'gateway',
-  core: 'controller',
-  intermodule: 'intermodule',
-  postgres: 'postgres',
-  asyncCloud: 'kafka',
-};
-
-const DEFAULT_STATION_POS: Record<IsoStationId, { x: number; y: number }> = {
-  client: { x: 105, y: 245 },
-  gateway: { x: 362, y: 165 },
-  core: { x: 532, y: 62 },
-  postgres: { x: 738, y: 36 },
-  intermodule: { x: 658, y: 152 },
-  asyncCloud: { x: 592, y: 245 },
-};
-
-const STATION_CENTER_OFFSET: Record<IsoStationId, { dx: number; dy: number; radius: number }> = {
-  client: { dx: 55, dy: 28, radius: 52 },
-  gateway: { dx: 46, dy: 34, radius: 46 },
-  core: { dx: 48, dy: 42, radius: 48 },
-  postgres: { dx: 50, dy: 55, radius: 48 },
-  intermodule: { dx: 81, dy: 20, radius: 46 },
-  asyncCloud: { dx: 74, dy: 52, radius: 56 },
-};
-
 const KIND_COLORS: Record<EdgeKind, string> = {
   http: '#d97706',
   internal: '#1d4ed8',
@@ -98,60 +88,13 @@ const KIND_COLORS: Record<EdgeKind, string> = {
   response: '#059669',
 };
 
-const STATION_INFO: Record<
-  IsoStationId,
-  {
-    title: string;
-    subtitle: string;
-    roleDesc: string;
-    nodeIds: NodeId[];
-  }
-> = {
-  client: {
-    title: 'Frontend Client Workstation',
-    subtitle: 'localhost:5173 · React + Axios',
-    roleDesc: 'Khởi tạo HTTP Request, đính kèm JWT Access Token, Idempotency-Key và hiển thị JSON Response trả về.',
-    nodeIds: ['frontend'],
-  },
-  gateway: {
-    title: 'Edge API Gateway & Security Firewall',
-    subtitle: ':8081 Netty Gateway · JWT & RateLimit',
-    roleDesc: 'Định tuyến qua Spring Cloud Gateway, gắn X-Correlation-Id, kiểm tra giới hạn lưu lượng (RateLimitingFilter) và xác thực JWT + RBAC.',
-    nodeIds: ['gateway', 'security'],
-  },
-  core: {
-    title: 'Spring Boot Core Engine (:8080)',
-    subtitle: 'Controller → ServiceImpl → JPA Repository',
-    roleDesc: 'Tiếp nhận request (@Valid), thực thi nghiệp vụ giao dịch/tài khoản trong @Transactional và truy vấn Hibernate JPA.',
-    nodeIds: ['controller', 'service', 'repository'],
-  },
-  intermodule: {
-    title: 'Cross-Module & Double-Entry Ledger',
-    subtitle: 'AccountApi · LedgerApi · AuditApi',
-    roleDesc: 'Giao tiếp nội bộ giữa các module: khóa tài khoản chống Deadlock, ghi sổ cái kép DEBIT/CREDIT và lưu vết kiểm toán.',
-    nodeIds: ['intermodule'],
-  },
-  postgres: {
-    title: 'PostgreSQL ACID Storage (:5433)',
-    subtitle: 'Database Tables & Double-Entry Persistence',
-    roleDesc: 'Lưu trữ dữ liệu bền vững chuẩn ACID (SELECT ... FOR UPDATE, tài khoản, giao dịch, bút toán sổ cái bất biến).',
-    nodeIds: ['postgres'],
-  },
-  asyncCloud: {
-    title: 'Redis Cache (:6379) & Kafka Bus (:9092)',
-    subtitle: 'In-Memory Cache & Async Event Streaming',
-    roleDesc: 'Redis đếm giới hạn tốc độ Request (Rate Limiting); Kafka phát sự kiện giao dịch bất đồng bộ để gửi thông báo & email.',
-    nodeIds: ['redis', 'kafka'],
-  },
-};
-
 function computeConnector(
   fromPos: { x: number; y: number },
   toPos: { x: number; y: number },
   fromMeta: { dx: number; dy: number; radius: number },
   toMeta: { dx: number; dy: number; radius: number },
-  perpShift = 0
-): { d: string; x1: number; y1: number; x2: number; y2: number } {
+  curveOffset = 0
+): { d: string; midX: number; midY: number } {
   const fx = fromPos.x + fromMeta.dx;
   const fy = fromPos.y + fromMeta.dy;
   const tx = toPos.x + toMeta.dx;
@@ -162,24 +105,87 @@ function computeConnector(
   const dist = Math.hypot(dx, dy) || 1;
   const ux = dx / dist;
   const uy = dy / dist;
-  const px = -uy * perpShift;
-  const py = ux * perpShift;
 
-  const startTrim = Math.min(fromMeta.radius, dist * 0.35);
-  const endTrim = Math.min(toMeta.radius, dist * 0.35);
+  const startTrim = Math.min(fromMeta.radius, dist * 0.32);
+  const endTrim = Math.min(toMeta.radius, dist * 0.32);
 
-  const x1 = fx + ux * startTrim + px;
-  const y1 = fy + uy * startTrim + py;
-  const x2 = tx - ux * endTrim + px;
-  const y2 = ty - uy * endTrim + py;
+  const x1 = fx + ux * startTrim;
+  const y1 = fy + uy * startTrim;
+  const x2 = tx - ux * endTrim;
+  const y2 = ty - uy * endTrim;
 
-  return { x1, y1, x2, y2, d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}` };
+  if (Math.abs(curveOffset) > 1) {
+    const cx = (x1 + x2) / 2 - uy * curveOffset;
+    const cy = (y1 + y2) / 2 + ux * curveOffset;
+    // Point on quadratic curve at t = 0.5
+    const midX = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
+    const midY = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
+    return {
+      d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
+      midX,
+      midY,
+    };
+  }
+
+  return {
+    d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`,
+    midX: (x1 + x2) / 2,
+    midY: (y1 + y2) / 2,
+  };
 }
 
-function computeSelfLoop(pos: { x: number; y: number }, meta: { dx: number; dy: number }): string {
-  const cx = pos.x + meta.dx;
-  const cy = pos.y + meta.dy;
-  return `M ${(cx - 18).toFixed(1)} ${(cy - 28).toFixed(1)} C ${(cx - 25).toFixed(1)} ${(cy - 64).toFixed(1)}, ${(cx + 25).toFixed(1)} ${(cy - 64).toFixed(1)}, ${(cx + 18).toFixed(1)} ${(cy - 28).toFixed(1)}`;
+function resolveActiveEdge(
+  step: FlowStep | null,
+  stepIdx: number,
+  steps: FlowStep[],
+  topology: FlowTopologySpec,
+  activeNode: DiagramNodeId | null
+): DiagramEdgeConfig | null {
+  if (!step || !activeNode) return null;
+
+  if (step.edgeKind === 'response') {
+    return topology.edges.find((e) => e.kind === 'response') || null;
+  }
+
+  if (stepIdx > 0) {
+    const prevNode = resolveVisualNodeForStep(steps[stepIdx - 1], topology);
+    const exactMatch = topology.edges.find((e) => e.from === prevNode && e.to === activeNode);
+    if (exactMatch) return exactMatch;
+  }
+
+  const kindMatch = topology.edges.find(
+    (e) => e.to === activeNode && e.kind === (step.edgeKind || 'internal')
+  );
+  if (kindMatch) return kindMatch;
+
+  return topology.edges.find((e) => e.to === activeNode) || topology.edges[0] || null;
+}
+
+function getStationHeaderIcon(nodeId: DiagramNodeId): React.ReactNode {
+  switch (nodeId) {
+    case 'frontend':
+      return <Laptop className="h-4 w-4" />;
+    case 'gateway':
+      return <Network className="h-4 w-4" />;
+    case 'security':
+      return <ShieldCheck className="h-4 w-4" />;
+    case 'dto':
+      return <FileJson2 className="h-4 w-4" />;
+    case 'controller':
+      return <Server className="h-4 w-4" />;
+    case 'service':
+      return <ServerCog className="h-4 w-4" />;
+    case 'intermodule':
+      return <Layers className="h-4 w-4" />;
+    case 'repository':
+      return <HardDrive className="h-4 w-4" />;
+    case 'postgres':
+      return <Database className="h-4 w-4" />;
+    case 'redis':
+      return <Zap className="h-4 w-4" />;
+    case 'kafka':
+      return <Workflow className="h-4 w-4" />;
+  }
 }
 
 export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
@@ -195,6 +201,12 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   authHeaderPreview,
   idempotencyKey,
   onExecute,
+  isPlaying,
+  speedMultiplier,
+  onChangeSpeed,
+  onStepBack,
+  onStepForward,
+  onReset,
   darkMode,
   showSidebar,
   onOpenSidebar,
@@ -207,17 +219,32 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<'network' | 'sequence'>('network');
 
-  // Pan & Zoom state
+  // Build bespoke topology per flow/model
+  const topology = useMemo(() => buildTopologyForFlow(flow), [flow]);
+
+  // Pan & Zoom canvas state
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
 
-  // Draggable Node Positions
-  const [stationPos, setStationPos] = useState<Record<IsoStationId, { x: number; y: number }>>(DEFAULT_STATION_POS);
-  const [draggingStation, setDraggingStation] = useState<IsoStationId | null>(null);
-  const [inspectedStation, setInspectedStation] = useState<IsoStationId | null>(null);
+  // Per-flow custom dragged positions (resets automatically per unique flow unless dragged by user)
+  const [positionsByFlow, setPositionsByFlow] = useState<
+    Record<string, Partial<Record<DiagramNodeId, { x: number; y: number }>>>
+  >({});
+  const [draggingNode, setDraggingNode] = useState<DiagramNodeId | null>(null);
+  const [inspectedNode, setInspectedNode] = useState<DiagramNodeId | null>(null);
   const [inspectorTab, setInspectorTab] = useState<'steps' | 'request' | 'response'>('steps');
 
+  // Floating Inspector Card position, size & zoom state
+  const [cardPos, setCardPos] = useState<{ x: number; y: number }>({ x: 14, y: 12 });
+  const [cardSize, setCardSize] = useState<{ w: number; h: number }>({ w: 400, h: 360 });
+  const [cardZoom, setCardZoom] = useState<number>(1);
+  const [cardMaximized, setCardMaximized] = useState(false);
+  const [isDraggingCard, setIsDraggingCard] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const diagramRootRef = useRef<HTMLDivElement | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const panRef = useRef<{
     startX: number;
@@ -228,13 +255,46 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   } | null>(null);
 
   const nodeDragRef = useRef<{
-    station: IsoStationId;
+    nodeId: DiagramNodeId;
     startClientX: number;
     startClientY: number;
     origX: number;
     origY: number;
     moved: boolean;
   } | null>(null);
+
+  const activeInspectedNode =
+    inspectedNode && topology.nodes.some((n) => n.id === inspectedNode) ? inspectedNode : null;
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
+
+  const handleToggleFullscreen = async () => {
+    if (!diagramRootRef.current) return;
+    try {
+      if (!document.fullscreenElement) {
+        await diagramRootRef.current.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      onToggleFocusMode();
+    }
+  };
+
+  const packetAnimDuration = `${Math.max(0.18, Number((0.85 / speedMultiplier).toFixed(2)))}s`;
+
+  const getNodePos = (nodeId: DiagramNodeId): { x: number; y: number } => {
+    const custom = positionsByFlow[flow.id]?.[nodeId];
+    if (custom) return custom;
+    const found = topology.nodes.find((n) => n.id === nodeId);
+    return found ? { x: found.x, y: found.y } : { x: 100, y: 100 };
+  };
 
   const handleWheelZoom = (e: React.WheelEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -253,18 +313,19 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     };
   };
 
-  const handleStartNodeDrag = (station: IsoStationId, e: React.PointerEvent<SVGGElement>) => {
+  const handleStartNodeDrag = (nodeId: DiagramNodeId, e: React.PointerEvent<SVGGElement>) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    const currentPos = getNodePos(nodeId);
     nodeDragRef.current = {
-      station,
+      nodeId,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      origX: stationPos[station].x,
-      origY: stationPos[station].y,
+      origX: currentPos.x,
+      origY: currentPos.y,
       moved: false,
     };
-    setDraggingStation(station);
+    setDraggingNode(nodeId);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -273,7 +334,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   };
 
   const handlePointerMoveCanvas = (e: React.PointerEvent<HTMLDivElement>) => {
-    // 1. Handle Individual Node Dragging
+    // 1. Free Dragging for Individual Diagram Nodes (Unbounded across SVG)
     if (nodeDragRef.current && svgRef.current) {
       const ctx = nodeDragRef.current;
       const dxPx = e.clientX - ctx.startClientX;
@@ -282,20 +343,32 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
         ctx.moved = true;
       }
       if (ctx.moved) {
-        const rect = svgRef.current.getBoundingClientRect();
-        const scaleX = rect.width > 0 ? W / rect.width : 1;
-        const scaleY = rect.height > 0 ? H / rect.height : 1;
-        const nextX = Math.max(-40, Math.min(W - 90, ctx.origX + dxPx * scaleX));
-        const nextY = Math.max(-20, Math.min(H - 80, ctx.origY + dyPx * scaleY));
-        setStationPos((prev) => ({
+        const ctm = svgRef.current.getScreenCTM();
+        let invScaleX = 1;
+        let invScaleY = 1;
+        if (ctm && ctm.a > 0 && ctm.d > 0) {
+          invScaleX = 1 / ctm.a;
+          invScaleY = 1 / ctm.d;
+        } else {
+          const rect = svgRef.current.getBoundingClientRect();
+          const uniformScale = Math.min(rect.width / DIAGRAM_CANVAS_W, rect.height / DIAGRAM_CANVAS_H);
+          invScaleX = uniformScale > 0 ? 1 / uniformScale : 1;
+          invScaleY = invScaleX;
+        }
+        const nextX = Math.round(ctx.origX + dxPx * invScaleX);
+        const nextY = Math.round(ctx.origY + dyPx * invScaleY);
+        setPositionsByFlow((prev) => ({
           ...prev,
-          [ctx.station]: { x: nextX, y: nextY },
+          [flow.id]: {
+            ...prev[flow.id],
+            [ctx.nodeId]: { x: nextX, y: nextY },
+          },
         }));
       }
       return;
     }
 
-    // 2. Handle Canvas Background Panning
+    // 2. Canvas Background Panning
     const ctx = panRef.current;
     if (!ctx) return;
     const dx = e.clientX - ctx.startX;
@@ -318,12 +391,12 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     if (nodeDragRef.current) {
       const ctx = nodeDragRef.current;
       if (!ctx.moved) {
-        // Pure click on node -> Inspect its processing details!
-        onSelectNode(STATION_TO_DEFAULT_NODE[ctx.station]);
-        setInspectedStation(ctx.station);
+        const mappedNode = ctx.nodeId === 'dto' ? 'controller' : ctx.nodeId;
+        onSelectNode(mappedNode);
+        setInspectedNode(ctx.nodeId);
       }
       nodeDragRef.current = null;
-      setDraggingStation(null);
+      setDraggingNode(null);
       return;
     }
 
@@ -341,149 +414,254 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   const handleResetView = () => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
-    setStationPos(DEFAULT_STATION_POS);
+    setPositionsByFlow((prev) => {
+      const copy = { ...prev };
+      delete copy[flow.id];
+      return copy;
+    });
   };
 
-  // Compute dynamic SVG edge paths based on current draggable node positions!
-  const dynamicEdges = useMemo(() => {
-    const lineClientGwFwd = computeConnector(stationPos.client, stationPos.gateway, STATION_CENTER_OFFSET.client, STATION_CENTER_OFFSET.gateway, -6);
-    const lineClientGwBack = computeConnector(stationPos.gateway, stationPos.client, STATION_CENTER_OFFSET.gateway, STATION_CENTER_OFFSET.client, -6);
+  // Drag Floating Inspector Card freely over Canvas
+  const handleStartCardDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || cardMaximized) return;
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origPos = { ...cardPos };
+    setIsDraggingCard(true);
 
-    const lineGwCoreFwd = computeConnector(stationPos.gateway, stationPos.core, STATION_CENTER_OFFSET.gateway, STATION_CENTER_OFFSET.core, -6);
-    const lineGwCoreBack = computeConnector(stationPos.core, stationPos.gateway, STATION_CENTER_OFFSET.core, STATION_CENTER_OFFSET.gateway, -6);
-
-    const lineCoreDbFwd = computeConnector(stationPos.core, stationPos.postgres, STATION_CENTER_OFFSET.core, STATION_CENTER_OFFSET.postgres, -6);
-    const lineCoreDbBack = computeConnector(stationPos.postgres, stationPos.core, STATION_CENTER_OFFSET.postgres, STATION_CENTER_OFFSET.core, -6);
-
-    const lineCoreMod = computeConnector(stationPos.core, stationPos.intermodule, STATION_CENTER_OFFSET.core, STATION_CENTER_OFFSET.intermodule, 0);
-    const lineModCore = computeConnector(stationPos.intermodule, stationPos.core, STATION_CENTER_OFFSET.intermodule, STATION_CENTER_OFFSET.core, 6);
-
-    const lineGwAsync = computeConnector(stationPos.gateway, stationPos.asyncCloud, STATION_CENTER_OFFSET.gateway, STATION_CENTER_OFFSET.asyncCloud, 0);
-    const lineCoreAsync = computeConnector(stationPos.core, stationPos.asyncCloud, STATION_CENTER_OFFSET.core, STATION_CENTER_OFFSET.asyncCloud, 0);
-
-    const loopGateway = computeSelfLoop(stationPos.gateway, STATION_CENTER_OFFSET.gateway);
-    const loopCore = computeSelfLoop(stationPos.core, STATION_CENTER_OFFSET.core);
-
-    const activePaths: Record<EdgeId, { d: string; kind: EdgeKind }> = {
-      'req-edge': { d: lineClientGwFwd.d, kind: 'http' },
-      'edge-sec': { d: loopGateway, kind: 'internal' },
-      'sec-redis': { d: lineGwAsync.d, kind: 'async' },
-      'sec-ctrl': { d: lineGwCoreFwd.d, kind: 'internal' },
-      'ctrl-svc': { d: loopCore, kind: 'internal' },
-      'svc-mod': { d: lineCoreMod.d, kind: 'internal' },
-      'mod-repo': { d: lineModCore.d, kind: 'internal' },
-      'svc-repo': { d: loopCore, kind: 'internal' },
-      'repo-db': { d: lineCoreDbFwd.d, kind: 'sql' },
-      'svc-kafka': { d: lineCoreAsync.d, kind: 'async' },
-      'svc-redis': { d: lineCoreAsync.d, kind: 'async' },
-      'ctrl-res': {
-        d: `M ${(stationPos.core.x + STATION_CENTER_OFFSET.core.dx).toFixed(1)} ${(stationPos.core.y + STATION_CENTER_OFFSET.core.dy).toFixed(1)} L ${(stationPos.gateway.x + STATION_CENTER_OFFSET.gateway.dx).toFixed(1)} ${(stationPos.gateway.y + STATION_CENTER_OFFSET.gateway.dy).toFixed(1)} L ${(stationPos.client.x + STATION_CENTER_OFFSET.client.dx).toFixed(1)} ${(stationPos.client.y + STATION_CENTER_OFFSET.client.dy).toFixed(1)}`,
-        kind: 'response',
-      },
+    const onMove = (ev: PointerEvent) => {
+      const wrapRect = canvasWrapRef.current?.getBoundingClientRect();
+      const maxX = wrapRect ? Math.max(40, wrapRect.width - 140) : 900;
+      const maxY = wrapRect ? Math.max(40, wrapRect.height - 60) : 500;
+      setCardPos({
+        x: Math.max(0, Math.min(maxX, origPos.x + (ev.clientX - startX))),
+        y: Math.max(0, Math.min(maxY, origPos.y + (ev.clientY - startY))),
+      });
     };
 
-    const baseLines = [
-      lineClientGwFwd,
-      lineClientGwBack,
-      lineGwCoreFwd,
-      lineGwCoreBack,
-      lineCoreDbFwd,
-      lineCoreDbBack,
-      lineCoreMod,
-      lineGwAsync,
-      lineCoreAsync,
-    ];
+    const onUp = () => {
+      setIsDraggingCard(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
 
-    return { activePaths, baseLines };
-  }, [stationPos]);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // Resize Floating Inspector Card freely via corner grip
+  const handleStartCardResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    if (cardMaximized) setCardMaximized(false);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origSize = { ...cardSize };
+
+    const onMove = (ev: PointerEvent) => {
+      const wrapRect = canvasWrapRef.current?.getBoundingClientRect();
+      const maxW = wrapRect ? Math.max(320, wrapRect.width - cardPos.x - 12) : 760;
+      const maxH = wrapRect ? Math.max(240, wrapRect.height - cardPos.y - 12) : 640;
+      setCardSize({
+        w: Math.max(290, Math.min(maxW, origSize.w + (ev.clientX - startX))),
+        h: Math.max(220, Math.min(maxH, origSize.h + (ev.clientY - startY))),
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const activeStep: FlowStep | null =
     currentStepIndex >= 0 && currentStepIndex < flow.steps.length
       ? flow.steps[currentStepIndex]
       : null;
 
-  const activeStation: IsoStationId | null = activeStep ? NODE_TO_STATION[activeStep.nodeId] : null;
-  const selectedStation: IsoStationId | null = selectedNodeId ? NODE_TO_STATION[selectedNodeId] : null;
-  const visitedStations = new Set(
-    (currentStepIndex >= 0 ? flow.steps.slice(0, currentStepIndex + 1) : []).map(
-      (s) => NODE_TO_STATION[s.nodeId]
+  const activeDiagramNode: DiagramNodeId | null = activeStep
+    ? resolveVisualNodeForStep(activeStep, topology)
+    : null;
+
+  const visitedDiagramNodes = new Set(
+    (currentStepIndex >= 0 ? flow.steps.slice(0, currentStepIndex + 1) : []).map((s) =>
+      resolveVisualNodeForStep(s, topology)
     )
   );
+
+  const selectedDiagramNode: DiagramNodeId | null = activeInspectedNode
+    ? activeInspectedNode
+    : selectedNodeId && topology.nodes.some((n) => n.id === selectedNodeId)
+    ? selectedNodeId
+    : null;
+
+  const activeEdgeConfig = resolveActiveEdge(
+    activeStep,
+    currentStepIndex,
+    flow.steps,
+    topology,
+    activeDiagramNode
+  );
+
+  const renderedEdges = useMemo(() => {
+    return topology.edges.map((edge) => {
+      const p = computeConnector(
+        getNodePos(edge.from),
+        getNodePos(edge.to),
+        NODE_CENTER_META[edge.from],
+        NODE_CENTER_META[edge.to],
+        edge.curveOffset || 0
+      );
+      return { ...edge, ...p };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topology, positionsByFlow, flow.id]);
+
+  const activePacketPath = useMemo(() => {
+    if (!activeStep || !activeEdgeConfig) return null;
+    if (activeStep.edgeKind === 'response') {
+      const pts = topology.responsePathOrder
+        .filter((id) => topology.nodes.some((n) => n.id === id))
+        .map((id) => {
+          const p = getNodePos(id);
+          const m = NODE_CENTER_META[id];
+          return `${(p.x + m.dx).toFixed(1)} ${(p.y + m.dy).toFixed(1)}`;
+        });
+      if (pts.length >= 2) {
+        return {
+          d: `M ${pts.join(' L ')}`,
+          kind: 'response' as EdgeKind,
+        };
+      }
+    }
+    const found = renderedEdges.find((e) => e.id === activeEdgeConfig.id);
+    if (!found) return null;
+    return {
+      d: found.d,
+      kind: activeStep.edgeKind || found.kind,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStep, activeEdgeConfig, renderedEdges, topology, positionsByFlow, flow.id]);
 
   const primaryStroke = darkMode ? '#60a5fa' : '#154296';
   const fillTint = darkMode ? '#1e3a8a' : '#dbeafe';
   const fillLight = darkMode ? '#172554' : '#eff6ff';
+  const faceBright = darkMode ? '#0f172a' : '#ffffff';
   const labelColor = darkMode ? '#e2e8f0' : '#0f172a';
   const subLabelColor = darkMode ? '#94a3b8' : '#475569';
 
-  const stationHighlight = (station: IsoStationId) => {
-    const isAct = activeStation === station;
-    const isSel = selectedStation === station || draggingStation === station;
-    const isVis = visitedStations.has(station);
-    if (isAct) return executionStatus === 'error' ? '#dc2626' : '#2563eb';
-    if (isSel) return '#d97706';
-    if (isVis) return '#059669';
+  const nodeHighlight = (nodeId: DiagramNodeId) => {
+    if (activeDiagramNode === nodeId) return executionStatus === 'error' ? '#dc2626' : '#2563eb';
+    if (selectedDiagramNode === nodeId || draggingNode === nodeId) return '#d97706';
+    if (visitedDiagramNodes.has(nodeId)) return '#059669';
     return primaryStroke;
   };
 
-  // Steps matching the inspected station for the Node Detail Card
-  const inspectedMeta = inspectedStation ? STATION_INFO[inspectedStation] : null;
+  // Steps matching the inspected diagram node
+  const inspectedMeta = activeInspectedNode ? getDiagramNodeInfo(activeInspectedNode, flow) : null;
   const inspectedSteps = useMemo(() => {
-    if (!inspectedStation) return [];
-    const allowedNodes = new Set(STATION_INFO[inspectedStation].nodeIds);
+    if (!activeInspectedNode) return [];
     return flow.steps
       .map((s, idx) => ({ ...s, idx }))
-      .filter((s) => allowedNodes.has(s.nodeId));
-  }, [inspectedStation, flow.steps]);
+      .filter((s) => {
+        const mapped = resolveVisualNodeForStep(s, topology);
+        if (activeInspectedNode === 'controller' && mapped === 'dto') return true;
+        return mapped === activeInspectedNode;
+      });
+  }, [activeInspectedNode, flow.steps, topology]);
 
   return (
     <div
+      ref={diagramRootRef}
       className={`relative border flex flex-col h-full overflow-hidden ${
         darkMode
           ? 'bg-[#0b1220] border-slate-700 blueprint-grid-dark'
           : 'bg-white border-slate-300 blueprint-grid'
       }`}
     >
-      {/* Top-Left Switcher Pills (MẠNG | TRÌNH TỰ) */}
-      <div className="px-3 pt-3 flex items-center justify-between gap-2 z-10">
-        <div className="inline-flex items-center gap-1 p-0.5 rounded bg-slate-100/80 dark:bg-slate-800/40 border border-slate-300/80">
-          <button
-            type="button"
-            onClick={() => setViewMode('network')}
-            className={`px-3 py-1 rounded text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
-              viewMode === 'network'
-                ? 'bg-[#154296] text-white shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900 bg-white'
-            }`}
+      {/* Top Bar: Switcher + Model/Architecture Tag + Focus Mode */}
+      <div className="px-3 pt-2.5 pb-1 flex flex-wrap items-center justify-between gap-2 z-10">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="inline-flex items-center gap-1 p-0.5 rounded bg-slate-100/80 dark:bg-slate-800/40 border border-slate-300/80 shrink-0">
+            <button
+              type="button"
+              onClick={() => setViewMode('network')}
+              className={`px-3 py-1 rounded text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'network'
+                  ? 'bg-[#154296] text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900 bg-white'
+              }`}
+            >
+              <Network className="h-3.5 w-3.5" />
+              <span>Mạng Backend</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('sequence')}
+              className={`px-3 py-1 rounded text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'sequence'
+                  ? 'bg-[#154296] text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900 bg-white'
+              }`}
+            >
+              <GitCommitHorizontal className="h-3.5 w-3.5" />
+              <span>Trình tự</span>
+            </button>
+          </div>
+
+          <div
+            className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded border border-indigo-200 bg-indigo-50/90 text-indigo-800 text-[10px] font-extrabold uppercase tracking-wider truncate"
+            title={topology.layoutTitle}
           >
-            <Network className="h-3.5 w-3.5" />
-            <span>Mạng</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('sequence')}
-            className={`px-3 py-1 rounded text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
-              viewMode === 'sequence'
-                ? 'bg-[#154296] text-white shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900 bg-white'
-            }`}
-          >
-            <GitCommitHorizontal className="h-3.5 w-3.5" />
-            <span>Trình tự</span>
-          </button>
+            <Activity className="h-3 w-3 shrink-0" />
+            <span>{topology.modelTag}</span>
+            <span className="font-mono font-semibold text-indigo-600">
+              ({topology.nodes.length} nodes)
+            </span>
+          </div>
         </div>
 
-        {/* Active Step Pill + Focus Mode Toggle */}
+        {/* Active Step Pill + Quick Run/Speed + Focus Mode + Native Fullscreen */}
         <div className="flex items-center gap-1.5 min-w-0">
           {activeStep ? (
-            <div className="px-2.5 py-1 rounded border border-blue-300 bg-blue-50 text-[#154296] text-[11px] font-mono font-bold truncate max-w-[380px]">
-              [{activeStep.stepNumber}/{flow.steps.length}] {activeStep.title} — {activeStep.filePath.split('/').pop()}
+            <div className="px-2.5 py-1 rounded border border-blue-300 bg-blue-50 text-[#154296] text-[11px] font-mono font-bold truncate max-w-[290px]">
+              [{activeStep.stepNumber}/{flow.steps.length}] {activeStep.title}
             </div>
           ) : (
             <div className="px-2.5 py-1 rounded border border-slate-200 bg-white/90 text-slate-500 text-[11px] font-mono truncate">
               {flow.method} {flow.endpointTemplate}
             </div>
           )}
+
+          {/* Quick Run + Speed Pill always reachable at Diagram Top Bar */}
+          <div className="flex items-center border border-blue-300 bg-white rounded overflow-hidden shrink-0 shadow-2xs">
+            <select
+              value={speedMultiplier}
+              onChange={(e) => onChangeSpeed(Number(e.target.value) as SpeedMultiplier)}
+              className="px-1.5 py-1 text-[10px] font-mono font-extrabold text-slate-700 bg-slate-50 border-r border-slate-200 cursor-pointer focus:outline-none"
+              title="Tốc độ chạy (0.25x - 5x)"
+            >
+              {SPEED_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={onExecute}
+              disabled={isPlaying}
+              className="px-2.5 py-1 bg-[#154296] hover:bg-blue-700 disabled:opacity-65 text-white text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition-colors"
+              title="Chạy mô phỏng luồng & gửi Request"
+            >
+              {isPlaying ? <Pause className="h-3 w-3 animate-pulse" /> : <Play className="h-3 w-3 fill-current" />}
+              <span>{isPlaying ? 'ĐANG CHẠY' : 'RUN'}</span>
+            </button>
+          </div>
 
           <button
             type="button"
@@ -493,17 +671,31 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                 ? 'bg-[#154296] text-white border-[#154296]'
                 : 'bg-white text-slate-600 border-slate-300 hover:border-blue-400 hover:text-[#154296]'
             }`}
-            title={isFocusMode ? 'Khôi phục các thanh điều khiển' : 'Phóng to Sơ đồ (Ẩn tất cả các bar)'}
+            title={isFocusMode ? 'Khôi phục các thanh điều khiển' : 'Mở rộng Sơ đồ (Ẩn tất cả các bar)'}
           >
             {isFocusMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             <span className="hidden sm:inline">{isFocusMode ? 'Thu nhỏ' : 'Mở rộng'}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            className={`p-1 rounded border text-[10px] font-extrabold uppercase flex items-center cursor-pointer transition-colors shrink-0 ${
+              isFullscreen
+                ? 'bg-[#154296] text-white border-[#154296]'
+                : 'bg-white text-slate-600 border-slate-300 hover:border-blue-400 hover:text-[#154296]'
+            }`}
+            title={isFullscreen ? 'Thoát Toàn màn hình (Esc)' : 'Xem Toàn màn hình (Fullscreen)'}
+          >
+            <Fullscreen className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
 
-      {/* VIEW 1: ISOMETRIC NETWORK TOPOLOGY (DRAGGABLE ITEMS + PAN + ZOOM) */}
+      {/* VIEW 1: PER-FLOW GRANULAR BACKEND TOPOLOGY */}
       {viewMode === 'network' ? (
         <div
+          ref={canvasWrapRef}
           onWheel={handleWheelZoom}
           onPointerDown={handlePointerDownCanvas}
           onPointerMove={handlePointerMoveCanvas}
@@ -511,21 +703,22 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
           onPointerCancel={handlePointerUpCanvas}
           onDoubleClick={handleResetView}
           className={`relative flex-1 overflow-hidden flex items-center justify-center p-2 touch-none ${
-            draggingStation || isPanning ? 'cursor-grabbing' : 'cursor-grab'
+            draggingNode || isPanning ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
           <div
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: 'center center',
-              transition: isPanning || draggingStation ? 'none' : 'transform 0.12s ease-out',
+              transition: isPanning || draggingNode ? 'none' : 'transform 0.12s ease-out',
             }}
             className="w-full h-full flex items-center justify-center"
           >
             <svg
               ref={svgRef}
-              viewBox={`0 0 ${W} ${H}`}
-              className="w-full h-full min-w-[640px] max-h-full select-none"
+              viewBox={`0 0 ${DIAGRAM_CANVAS_W} ${DIAGRAM_CANVAS_H}`}
+              style={{ overflow: 'visible' }}
+              className="w-full h-full min-w-[680px] max-h-full select-none overflow-visible"
             >
               <defs>
                 <marker id="iso-arrow-muted" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
@@ -538,315 +731,222 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                 ))}
               </defs>
 
-              {/* ── Dynamic Dashed Isometric Links following dragged nodes ── */}
-              {dynamicEdges.baseLines.map((ln, idx) => (
-                <line
-                  key={idx}
-                  x1={ln.x1}
-                  y1={ln.y1}
-                  x2={ln.x2}
-                  y2={ln.y2}
-                  stroke="#93c5fd"
-                  strokeWidth="1.5"
-                  strokeDasharray="5 4"
-                  markerEnd="url(#iso-arrow-muted)"
-                />
-              ))}
+              {/* Layer 1: Base Per-Flow Dashed Links */}
+              {renderedEdges.map((edge) => {
+                const isResponse = edge.kind === 'response';
+                const isAsyncEdge = edge.kind === 'async';
+                const strokeCol = isResponse
+                  ? '#86efac'
+                  : isAsyncEdge
+                  ? '#c4b5fd'
+                  : '#93c5fd';
+                return (
+                  <path
+                    key={edge.id}
+                    d={edge.d}
+                    fill="none"
+                    stroke={strokeCol}
+                    strokeWidth={isResponse ? '1.6' : '1.7'}
+                    strokeDasharray={edge.dashed || isResponse || isAsyncEdge ? '5 4' : '4 3'}
+                    markerEnd={
+                      isResponse
+                        ? 'url(#iso-arrow-response)'
+                        : isAsyncEdge
+                        ? 'url(#iso-arrow-async)'
+                        : 'url(#iso-arrow-muted)'
+                    }
+                    opacity={0.85}
+                  />
+                );
+              })}
 
-              {/* ── Active Animated Edge Path & Travelling Packet ── */}
-              {activeStep?.edgeId && dynamicEdges.activePaths[activeStep.edgeId] && (
+              {/* Layer 2: Active Step Animated Marching Edge + Travelling Packet */}
+              {activePacketPath && (
                 <g>
                   <path
-                    d={dynamicEdges.activePaths[activeStep.edgeId].d}
+                    d={activePacketPath.d}
                     fill="none"
-                    stroke={KIND_COLORS[activeStep.edgeKind || dynamicEdges.activePaths[activeStep.edgeId].kind]}
-                    strokeWidth="3"
+                    stroke={KIND_COLORS[activePacketPath.kind]}
+                    strokeWidth="3.2"
                     className="animate-dash-march"
-                    markerEnd={`url(#iso-arrow-${activeStep.edgeKind || dynamicEdges.activePaths[activeStep.edgeId].kind})`}
+                    markerEnd={`url(#iso-arrow-${activePacketPath.kind})`}
                   />
-                  <circle
-                    r="6"
-                    fill={KIND_COLORS[activeStep.edgeKind || dynamicEdges.activePaths[activeStep.edgeId].kind]}
-                    opacity="0.3"
-                  >
-                    <animateMotion
-                      dur="0.85s"
-                      repeatCount="indefinite"
-                      path={dynamicEdges.activePaths[activeStep.edgeId].d}
-                    />
+                  <circle r="6.5" fill={KIND_COLORS[activePacketPath.kind]} opacity="0.28">
+                    <animateMotion dur={packetAnimDuration} repeatCount="indefinite" path={activePacketPath.d} />
                   </circle>
                   <circle
-                    r="3.8"
+                    r="4"
                     fill="#ffffff"
-                    stroke={KIND_COLORS[activeStep.edgeKind || dynamicEdges.activePaths[activeStep.edgeId].kind]}
-                    strokeWidth="2.5"
+                    stroke={KIND_COLORS[activePacketPath.kind]}
+                    strokeWidth="2.4"
                   >
-                    <animateMotion
-                      dur="0.85s"
-                      repeatCount="indefinite"
-                      path={dynamicEdges.activePaths[activeStep.edgeId].d}
-                    />
+                    <animateMotion dur={packetAnimDuration} repeatCount="indefinite" path={activePacketPath.d} />
                   </circle>
                 </g>
               )}
 
-              {/* ══════════════════════════════════════════════════
-                  ITEM 1: LAPTOP (Frontend Client) - DRAGGABLE
-                  ══════════════════════════════════════════════════ */}
-              <g
-                transform={`translate(${stationPos.client.x}, ${stationPos.client.y})`}
-                onPointerDown={(e) => handleStartNodeDrag('client', e)}
-                className={draggingStation === 'client' ? 'cursor-grabbing' : 'cursor-grab'}
-              >
-                {(activeStation === 'client' || inspectedStation === 'client') && (
-                  <ellipse cx="48" cy="52" rx="68" ry="38" fill="rgba(37, 99, 235, 0.12)" stroke="#2563eb" strokeDasharray="4 3" />
-                )}
-                <polygon
-                  points="28,0 82,-22 82,25 28,48"
-                  fill={fillLight}
-                  stroke={stationHighlight('client')}
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                />
-                <polygon
-                  points="33,5 77,-13 77,20 33,39"
-                  fill={fillTint}
-                  stroke={stationHighlight('client')}
-                  strokeWidth="1"
-                />
-                <polygon
-                  points="28,48 82,25 112,42 58,66"
-                  fill={fillLight}
-                  stroke={stationHighlight('client')}
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                />
-                <polygon
-                  points="28,48 58,66 58,72 28,54"
-                  fill={fillTint}
-                  stroke={stationHighlight('client')}
-                  strokeWidth="1.5"
-                />
-                <polygon
-                  points="58,66 112,42 112,48 58,72"
-                  fill={fillTint}
-                  stroke={stationHighlight('client')}
-                  strokeWidth="1.5"
-                />
-                <text x="48" y="94" textAnchor="middle" fontSize="13" fontWeight="800" fill={labelColor}>
-                  Frontend Client
-                </text>
-                <text x="48" y="110" textAnchor="middle" fontSize="11" fontFamily="JetBrains Mono" fill={subLabelColor}>
-                  localhost:5173 (React)
-                </text>
-              </g>
-
-              {/* ══════════════════════════════════════════════════
-                  ITEM 2: ROUTER / GATEWAY (:8081 & Security) - DRAGGABLE
-                  ══════════════════════════════════════════════════ */}
-              <g
-                transform={`translate(${stationPos.gateway.x}, ${stationPos.gateway.y})`}
-                onPointerDown={(e) => handleStartNodeDrag('gateway', e)}
-                className={draggingStation === 'gateway' ? 'cursor-grabbing' : 'cursor-grab'}
-              >
-                {(activeStation === 'gateway' || inspectedStation === 'gateway') && (
-                  <ellipse cx="42" cy="36" rx="66" ry="36" fill="rgba(37, 99, 235, 0.12)" stroke="#2563eb" strokeDasharray="4 3" />
-                )}
-                <line x1="65" y1="8" x2="65" y2="-22" stroke={stationHighlight('gateway')} strokeWidth="2.2" />
-                <circle cx="65" cy="-24" r="3" fill={stationHighlight('gateway')} />
-                <polygon
-                  points="6,26 46,8 86,26 46,44"
-                  fill={fillLight}
-                  stroke={stationHighlight('gateway')}
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                />
-                <polygon
-                  points="6,26 46,44 46,60 6,42"
-                  fill={fillTint}
-                  stroke={stationHighlight('gateway')}
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                />
-                <polygon
-                  points="46,44 86,26 86,42 46,60"
-                  fill="#ffffff"
-                  stroke={stationHighlight('gateway')}
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                />
-                <path d="M 36 26 L 56 26 M 46 19 L 46 33" stroke={stationHighlight('gateway')} strokeWidth="1.5" />
-                <circle cx="18" cy="40" r="2.2" fill={stationHighlight('gateway')} />
-                <circle cx="27" cy="44" r="2.2" fill={stationHighlight('gateway')} />
-                <text x="46" y="82" textAnchor="middle" fontSize="13" fontWeight="800" fill={labelColor}>
-                  Gateway &amp; Security
-                </text>
-                <text x="46" y="98" textAnchor="middle" fontSize="11" fontFamily="JetBrains Mono" fill={subLabelColor}>
-                  :8081 • JWT • RateLimit
-                </text>
-              </g>
-
-              {/* ══════════════════════════════════════════════════
-                  ITEM 3: CONTROLLER & SERVICE SERVER STACK - DRAGGABLE
-                  ══════════════════════════════════════════════════ */}
-              <g
-                transform={`translate(${stationPos.core.x}, ${stationPos.core.y})`}
-                onPointerDown={(e) => handleStartNodeDrag('core', e)}
-                className={draggingStation === 'core' ? 'cursor-grabbing' : 'cursor-grab'}
-              >
-                {(activeStation === 'core' || inspectedStation === 'core') && (
-                  <ellipse cx="45" cy="42" rx="70" ry="42" fill="rgba(37, 99, 235, 0.12)" stroke="#2563eb" strokeDasharray="4 3" />
-                )}
-                <polygon points="10,20 48,4 86,20 48,36" fill={fillLight} stroke={stationHighlight('core')} strokeWidth="2" />
-                <polygon points="10,20 48,36 48,54 10,38" fill={fillTint} stroke={stationHighlight('core')} strokeWidth="2" />
-                <polygon points="48,36 86,20 86,38 48,54" fill="#ffffff" stroke={stationHighlight('core')} strokeWidth="2" />
-                <polygon points="10,44 48,60 48,78 10,62" fill={fillTint} stroke={stationHighlight('core')} strokeWidth="2" />
-                <polygon points="48,60 86,44 86,62 48,78" fill="#ffffff" stroke={stationHighlight('core')} strokeWidth="2" />
-                <circle cx="20" cy="33" r="2" fill="#10b981" />
-                <circle cx="20" cy="57" r="2" fill="#2563eb" />
-                <line x1="28" y1="36" x2="40" y2="41" stroke={stationHighlight('core')} strokeWidth="1.5" />
-                <line x1="28" y1="60" x2="40" y2="65" stroke={stationHighlight('core')} strokeWidth="1.5" />
-
-                <text x="48" y="-8" textAnchor="middle" fontSize="13" fontWeight="800" fill={labelColor}>
-                  {flow.nodeMeta.controllerFile}
-                </text>
-                <text x="48" y="96" textAnchor="middle" fontSize="11" fontFamily="JetBrains Mono" fill={subLabelColor}>
-                  {flow.nodeMeta.serviceFile} (:8080)
-                </text>
-              </g>
-
-              {/* ══════════════════════════════════════════════════
-                  ITEM 4: POSTGRESQL DATABASE TOWER (:5433) - DRAGGABLE
-                  ══════════════════════════════════════════════════ */}
-              <g
-                transform={`translate(${stationPos.postgres.x}, ${stationPos.postgres.y})`}
-                onPointerDown={(e) => handleStartNodeDrag('postgres', e)}
-                className={draggingStation === 'postgres' ? 'cursor-grabbing' : 'cursor-grab'}
-              >
-                {(activeStation === 'postgres' || inspectedStation === 'postgres') && (
-                  <ellipse cx="44" cy="56" rx="68" ry="48" fill="rgba(234, 88, 12, 0.12)" stroke="#ea580c" strokeDasharray="4 3" />
-                )}
-                <polygon points="12,24 50,6 88,24 50,42" fill={fillLight} stroke={stationHighlight('postgres')} strokeWidth="2" />
-                <polygon points="12,24 50,42 50,104 12,86" fill={fillTint} stroke={stationHighlight('postgres')} strokeWidth="2" />
-                <polygon points="50,42 88,24 88,86 50,104" fill="#ffffff" stroke={stationHighlight('postgres')} strokeWidth="2" />
-                <line x1="18" y1="40" x2="44" y2="52" stroke={stationHighlight('postgres')} strokeWidth="2" />
-                <line x1="18" y1="54" x2="44" y2="66" stroke={stationHighlight('postgres')} strokeWidth="2" />
-                <line x1="18" y1="68" x2="44" y2="80" stroke={stationHighlight('postgres')} strokeWidth="2" />
-                <circle cx="58" cy="48" r="2.2" fill="#f97316" />
-                <circle cx="58" cy="60" r="2.2" fill="#f97316" />
-
-                <text x="50" y="-4" textAnchor="middle" fontSize="13" fontWeight="800" fill={labelColor}>
-                  PostgreSQL DB
-                </text>
-                <text x="50" y="122" textAnchor="middle" fontSize="10.5" fontFamily="JetBrains Mono" fill="#c2410c" fontWeight="700">
-                  :5433 ({flow.nodeMeta.dbTables.slice(0, 2).join(', ')})
-                </text>
-              </g>
-
-              {/* ══════════════════════════════════════════════════
-                  ITEM 5: CROSS-MODULE / REPOSITORY HUB - DRAGGABLE
-                  ══════════════════════════════════════════════════ */}
-              {flow.nodeMeta.intermoduleFile && (
-                <g
-                  transform={`translate(${stationPos.intermodule.x}, ${stationPos.intermodule.y})`}
-                  onPointerDown={(e) => handleStartNodeDrag('intermodule', e)}
-                  className={draggingStation === 'intermodule' ? 'cursor-grabbing' : 'cursor-grab'}
-                >
-                  {(activeStation === 'intermodule' || inspectedStation === 'intermodule') && (
+              {/* Layer 3: Edge Info Pills rendered ABOVE all wires & packets */}
+              {renderedEdges.map((edge) => {
+                if (!edge.label) return null;
+                const isResponse = edge.kind === 'response';
+                const isAsyncEdge = edge.kind === 'async';
+                const isActiveEdge = activeEdgeConfig?.id === edge.id;
+                const strokeCol = isActiveEdge
+                  ? KIND_COLORS[activeStep?.edgeKind || edge.kind]
+                  : isResponse
+                  ? '#4ade80'
+                  : isAsyncEdge
+                  ? '#a78bfa'
+                  : '#60a5fa';
+                const pillWidth = Math.max(58, Math.round(edge.label.length * 5.8 + 16));
+                return (
+                  <g
+                    key={`lbl-${edge.id}`}
+                    transform={`translate(${edge.midX.toFixed(1)}, ${edge.midY.toFixed(1)})`}
+                    className="pointer-events-none"
+                  >
                     <rect
-                      x="-5"
-                      y="-5"
-                      width="172"
-                      height="50"
-                      rx="7"
-                      fill="rgba(37, 99, 235, 0.08)"
-                      stroke="#2563eb"
-                      strokeDasharray="4 3"
+                      x={(-pillWidth / 2).toFixed(1)}
+                      y="-9.5"
+                      width={pillWidth}
+                      height="17"
+                      rx="4.5"
+                      fill={darkMode ? '#0f172a' : '#ffffff'}
+                      fillOpacity={1}
+                      stroke={strokeCol}
+                      strokeWidth={isActiveEdge ? '1.5' : '1'}
                     />
-                  )}
-                  <rect
-                    x="0"
-                    y="0"
-                    width="162"
-                    height="40"
-                    rx="4"
-                    fill={fillLight}
-                    stroke={stationHighlight('intermodule')}
-                    strokeWidth="1.8"
-                  />
-                  <text x="81" y="16" textAnchor="middle" fontSize="10.5" fontWeight="800" fill={labelColor}>
-                    Cross-Module / Ledger
-                  </text>
-                  <text x="81" y="31" textAnchor="middle" fontSize="9.5" fontFamily="JetBrains Mono" fill={subLabelColor}>
-                    {flow.nodeMeta.intermoduleFile.slice(0, 24)}
-                  </text>
-                </g>
-              )}
+                    <text
+                      x="0"
+                      y="2.5"
+                      textAnchor="middle"
+                      fontSize="8.5"
+                      fontFamily="JetBrains Mono"
+                      fontWeight="700"
+                      fill={darkMode ? '#f1f5f9' : '#1e293b'}
+                    >
+                      {edge.label}
+                    </text>
+                  </g>
+                );
+              })}
 
-              {/* ══════════════════════════════════════════════════
-                  ITEM 6: CLOUD (Kafka & Redis Event Bus) - DRAGGABLE
-                  ══════════════════════════════════════════════════ */}
-              <g
-                transform={`translate(${stationPos.asyncCloud.x}, ${stationPos.asyncCloud.y})`}
-                onPointerDown={(e) => handleStartNodeDrag('asyncCloud', e)}
-                className={draggingStation === 'asyncCloud' ? 'cursor-grabbing' : 'cursor-grab'}
-              >
-                {(activeStation === 'asyncCloud' || inspectedStation === 'asyncCloud') && (
-                  <ellipse cx="75" cy="54" rx="88" ry="48" fill="rgba(124, 58, 237, 0.1)" stroke="#7c3aed" strokeDasharray="4 3" />
-                )}
-                <path
-                  d="M 32,76 C 12,76 4,62 12,48 C 14,34 32,26 48,32 C 58,14 92,14 104,34 C 122,30 138,44 134,62 C 138,74 126,84 112,84 L 36,84 Z"
-                  fill={fillLight}
-                  stroke={stationHighlight('asyncCloud')}
-                  strokeWidth="2.2"
-                  strokeLinejoin="round"
-                />
-                <circle cx="88" cy="54" r="18" fill="#ffffff" stroke={stationHighlight('asyncCloud')} strokeWidth="1.6" />
-                <ellipse cx="88" cy="54" rx="8" ry="18" fill="none" stroke={stationHighlight('asyncCloud')} strokeWidth="1.2" />
-                <line x1="70" y1="54" x2="106" y2="54" stroke={stationHighlight('asyncCloud')} strokeWidth="1.2" />
-                <line x1="74" y1="45" x2="102" y2="45" stroke={stationHighlight('asyncCloud')} strokeWidth="1" />
-                <line x1="74" y1="63" x2="102" y2="63" stroke={stationHighlight('asyncCloud')} strokeWidth="1" />
-
-                <text x="74" y="106" textAnchor="middle" fontSize="13" fontWeight="800" fill={labelColor}>
-                  Redis &amp; Kafka Bus
-                </text>
-                <text x="74" y="122" textAnchor="middle" fontSize="10.5" fontFamily="JetBrains Mono" fill={subLabelColor}>
-                  :6379 Cache • :9092 Events
-                </text>
-              </g>
+              {/* Granular Draggable Nodes Specific to This Flow */}
+              {topology.nodes.map((node) => {
+                const pos = getNodePos(node.id);
+                const isAct = activeDiagramNode === node.id;
+                const isInspected = activeInspectedNode === node.id || selectedDiagramNode === node.id;
+                const stroke = nodeHighlight(node.id);
+                return (
+                  <g
+                    key={node.id}
+                    transform={`translate(${pos.x}, ${pos.y})`}
+                    onPointerDown={(e) => handleStartNodeDrag(node.id, e)}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    className={draggingNode === node.id ? 'cursor-grabbing' : 'cursor-grab'}
+                  >
+                    <BlueprintNodeShape
+                      node={node}
+                      stroke={stroke}
+                      fillTint={fillTint}
+                      fillLight={fillLight}
+                      faceBright={faceBright}
+                      labelColor={labelColor}
+                      subLabelColor={subLabelColor}
+                      isActiveOrInspected={isAct || isInspected}
+                    />
+                  </g>
+                );
+              })}
             </svg>
           </div>
 
-          {/* ── INTERACTIVE ITEM PROCESSING + REQUEST / RESPONSE INSPECTOR CARD ── */}
-          {inspectedStation && inspectedMeta && (
+          {/* ── DRAGGABLE & RESIZABLE / ZOOMABLE ITEM INSPECTOR CARD ── */}
+          {activeInspectedNode && inspectedMeta && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
-              className={`absolute top-2.5 left-3 z-30 w-96 max-w-[94%] max-h-[85%] flex flex-col rounded border shadow-xl overflow-hidden ${
+              style={
+                cardMaximized
+                  ? { left: '12px', top: '10px', right: '12px', bottom: '46px' }
+                  : {
+                      left: `${cardPos.x}px`,
+                      top: `${cardPos.y}px`,
+                      width: `${cardSize.w}px`,
+                      height: `${cardSize.h}px`,
+                    }
+              }
+              className={`absolute z-30 flex flex-col rounded border shadow-2xl overflow-hidden ${
                 darkMode
-                  ? 'bg-[#0f172a]/95 border-blue-500/60 text-slate-100'
-                  : 'bg-white/98 border-blue-400 text-slate-800 backdrop-blur-xs'
+                  ? 'bg-[#0f172a]/96 border-blue-500/70 text-slate-100'
+                  : 'bg-white/98 border-blue-500 text-slate-800 backdrop-blur-xs'
               }`}
             >
-              {/* Card Header */}
-              <div className="px-3 py-2 bg-[#154296] text-white flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-extrabold truncate">{inspectedMeta.title}</div>
-                  <div className="text-[10px] font-mono text-blue-200 truncate">{inspectedMeta.subtitle}</div>
+              {/* Draggable Card Header Bar */}
+              <div
+                onPointerDown={handleStartCardDrag}
+                className={`px-3 py-2 bg-[#154296] text-white flex items-center justify-between gap-2 select-none ${
+                  cardMaximized ? '' : isDraggingCard ? 'cursor-grabbing' : 'cursor-move'
+                }`}
+                title="Kéo thanh tiêu đề để di chuyển bảng • Dùng +/- hoặc góc phải dưới để thu phóng"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <GripHorizontal className="h-3.5 w-3.5 text-blue-200 shrink-0" />
+                  <div className="h-6 w-6 rounded bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
+                    {getStationHeaderIcon(activeInspectedNode)}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold truncate">{inspectedMeta.title}</div>
+                    <div className="text-[9.5px] font-mono text-blue-200 truncate">{inspectedMeta.subtitle}</div>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setInspectedStation(null)}
-                  className="p-0.5 rounded hover:bg-white/20 text-white cursor-pointer shrink-0"
-                  title="Đóng chi tiết item"
+
+                {/* Zoom Scale + Maximize + Close Controls */}
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="flex items-center gap-1 shrink-0"
                 >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setCardZoom((z) => Math.max(0.8, Number((z - 0.1).toFixed(2))))}
+                    className="p-1 rounded hover:bg-white/20 text-white cursor-pointer"
+                    title="Thu nhỏ nội dung (-)"
+                  >
+                    <ZoomOut className="h-3 w-3" />
+                  </button>
+                  <span className="text-[9.5px] font-mono font-bold px-1 bg-white/15 rounded">
+                    {Math.round(cardZoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCardZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(2))))}
+                    className="p-1 rounded hover:bg-white/20 text-white cursor-pointer"
+                    title="Phóng to nội dung (+)"
+                  >
+                    <ZoomIn className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCardMaximized((m) => !m)}
+                    className="p-1 rounded hover:bg-white/20 text-white cursor-pointer"
+                    title={cardMaximized ? 'Thu về kích thước cửa sổ' : 'Phóng to tối đa'}
+                  >
+                    {cardMaximized ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectedNode(null)}
+                    className="p-1 rounded hover:bg-rose-500/80 text-white cursor-pointer"
+                    title="Đóng bảng chi tiết"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
 
-              {/* 3 Tabs inside Item Card: Chi tiết Xử lý | Request | Response */}
+              {/* 3 Tabs: Chi tiết xử lý | Request | Response */}
               <div
-                className={`px-2 py-1.5 border-b flex items-center gap-1 ${
+                className={`px-2 py-1.5 border-b flex items-center gap-1 shrink-0 ${
                   darkMode ? 'bg-slate-900 border-slate-700' : 'bg-slate-50 border-slate-200'
                 }`}
               >
@@ -890,193 +990,291 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                 </button>
               </div>
 
-              {/* Tab Content */}
-              <div className="p-3 overflow-y-auto space-y-2.5 text-xs">
-                {inspectorTab === 'steps' && (
-                  <>
-                    <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-                      {inspectedMeta.roleDesc}
-                    </p>
+              {/* Scrollable + Zoom-Scalable Tab Body */}
+              <div className="flex-1 overflow-auto p-3">
+                <div
+                  style={{
+                    fontSize: `${Math.round(12 * cardZoom)}px`,
+                    transform: cardZoom !== 1 ? `scale(${cardZoom})` : undefined,
+                    transformOrigin: 'top left',
+                    width: cardZoom !== 1 ? `${100 / cardZoom}%` : '100%',
+                  }}
+                  className="space-y-2.5"
+                >
+                  {inspectorTab === 'steps' && (
+                    <>
+                      <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                        {inspectedMeta.roleDesc}
+                      </p>
 
-                    {inspectedStation === 'postgres' && (
-                      <div className="space-y-1">
-                        <div className="text-[10px] font-extrabold uppercase text-orange-600 flex items-center gap-1">
-                          <Database className="h-3 w-3" />
-                          <span>Bảng SQL liên quan</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1">
-                          {flow.nodeMeta.dbTables.map((tbl) => (
-                            <span
-                              key={tbl}
-                              className="px-1.5 py-0.5 rounded bg-orange-50 border border-orange-200 text-orange-800 font-mono text-[10px] font-bold"
-                            >
-                              {tbl}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="space-y-1.5">
-                      <div className="text-[10px] font-extrabold uppercase text-slate-400 flex items-center gap-1">
-                        <Code2 className="h-3 w-3 text-blue-600" />
-                        <span>Các bước xử lý tại đây</span>
-                      </div>
-
-                      {inspectedSteps.length === 0 ? (
-                        <div className="text-[11px] italic text-slate-400 bg-slate-50 dark:bg-slate-800/60 p-2 rounded border border-slate-200 dark:border-slate-700">
-                          Item này không tham gia trực tiếp trong luồng API đang chọn ({flow.method} {flow.endpointTemplate}).
-                        </div>
-                      ) : (
-                        inspectedSteps.map((st) => (
-                          <button
-                            key={st.stepNumber}
-                            type="button"
-                            onClick={() => onJumpToStep(st.idx)}
-                            className={`w-full text-left p-2 rounded border transition-colors cursor-pointer space-y-1 ${
-                              st.idx === currentStepIndex
-                                ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60'
-                                : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="text-[11px] font-extrabold text-[#154296] dark:text-blue-400">
-                                Bước {st.stepNumber}: {st.title}
-                              </span>
-                              <span className="text-[9.5px] font-mono text-slate-400">~{st.durationMs}ms</span>
-                            </div>
-                            <div className="text-[10px] font-mono text-slate-700 dark:text-slate-300 flex items-start gap-1 break-all">
-                              <FileCode2 className="h-3 w-3 text-cyan-600 shrink-0 mt-0.5" />
-                              <span>{st.filePath}</span>
-                            </div>
-                            <div className="text-[10px] font-mono bg-slate-900 text-emerald-300 px-1.5 py-1 rounded break-all">
-                              {st.methodSignature}
-                            </div>
-                            {st.sqlOrOperation && (
-                              <div className="text-[9.5px] font-mono bg-amber-50 border border-amber-200 text-amber-900 px-1.5 py-1 rounded break-all">
-                                {st.sqlOrOperation}
-                              </div>
-                            )}
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  </>
-                )}
-
-                {inspectorTab === 'request' && (
-                  <div className="space-y-2.5">
-                    <div>
-                      <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
-                        Endpoint &amp; Method
-                      </div>
-                      <div className="p-2 rounded bg-slate-900 text-amber-300 font-mono text-[10.5px] break-all">
-                        <span className="font-extrabold text-white mr-1.5">{flow.method}</span>
-                        {resolvedUrl}
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
-                        Request Headers
-                      </div>
-                      <div className="p-2 rounded border border-slate-200 bg-slate-50 font-mono text-[10px] text-slate-700 space-y-0.5">
-                        <div className="truncate">
-                          <span className="text-slate-400">Authorization:</span> {authHeaderPreview}
-                        </div>
-                        <div className="truncate">
-                          <span className="text-slate-400">X-Correlation-Id:</span>{' '}
-                          {executionResult?.correlationId || 'Auto-generated by Gateway'}
-                        </div>
-                        {flow.defaultHeaders?.['Idempotency-Key'] && (
-                          <div className="truncate">
-                            <span className="text-slate-400">Idempotency-Key:</span> {idempotencyKey}
+                      {activeInspectedNode === 'postgres' && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-extrabold uppercase text-orange-600 flex items-center gap-1">
+                            <Database className="h-3 w-3" />
+                            <span>Bảng SQL liên quan</span>
                           </div>
+                          <div className="flex flex-wrap gap-1">
+                            {flow.nodeMeta.dbTables.map((tbl) => (
+                              <span
+                                key={tbl}
+                                className="px-1.5 py-0.5 rounded bg-orange-50 border border-orange-200 text-orange-800 font-mono text-[10px] font-bold"
+                              >
+                                {tbl}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] font-extrabold uppercase text-slate-400 flex items-center gap-1">
+                          <Code2 className="h-3 w-3 text-blue-600" />
+                          <span>Các bước xử lý tại node này</span>
+                        </div>
+
+                        {inspectedSteps.length === 0 ? (
+                          <div className="text-[11px] italic text-slate-400 bg-slate-50 dark:bg-slate-800/60 p-2 rounded border border-slate-200 dark:border-slate-700">
+                            Component kiến trúc hỗ trợ luồng {flow.method} {flow.endpointTemplate}.
+                          </div>
+                        ) : (
+                          inspectedSteps.map((st) => (
+                            <button
+                              key={st.stepNumber}
+                              type="button"
+                              onClick={() => onJumpToStep(st.idx)}
+                              className={`w-full text-left p-2 rounded border transition-colors cursor-pointer space-y-1 ${
+                                st.idx === currentStepIndex
+                                  ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60'
+                                  : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[11px] font-extrabold text-[#154296] dark:text-blue-400">
+                                  Bước {st.stepNumber}: {st.title}
+                                </span>
+                                <span className="text-[9.5px] font-mono text-slate-400">~{st.durationMs}ms</span>
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-700 dark:text-slate-300 flex items-start gap-1 break-all">
+                                <FileCode2 className="h-3 w-3 text-cyan-600 shrink-0 mt-0.5" />
+                                <span>{st.filePath}</span>
+                              </div>
+                              <div className="text-[10px] font-mono bg-slate-900 text-emerald-300 px-1.5 py-1 rounded break-all">
+                                {st.methodSignature}
+                              </div>
+                              {st.sqlOrOperation && (
+                                <div className="text-[9.5px] font-mono bg-amber-50 border border-amber-200 text-amber-900 px-1.5 py-1 rounded break-all">
+                                  {st.sqlOrOperation}
+                                </div>
+                              )}
+                            </button>
+                          ))
                         )}
                       </div>
-                    </div>
+                    </>
+                  )}
 
-                    <div>
-                      <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
-                        {inspectedStation === 'postgres'
-                          ? 'SQL Queries thực thi xuống Database'
-                          : 'JSON Body / Đầu vào xử lý'}
+                  {inspectorTab === 'request' && (
+                    <div className="space-y-2.5">
+                      <div>
+                        <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                          Endpoint &amp; Method
+                        </div>
+                        <div className="p-2 rounded bg-slate-900 text-amber-300 font-mono text-[10.5px] break-all">
+                          <span className="font-extrabold text-white mr-1.5">{flow.method}</span>
+                          {resolvedUrl}
+                        </div>
                       </div>
-                      {inspectedStation === 'postgres' ? (
-                        <pre className="p-2 rounded bg-slate-900 text-orange-300 font-mono text-[10px] overflow-x-auto max-h-40 whitespace-pre-wrap">
-                          {inspectedSteps
-                            .map((s) => s.sqlOrOperation)
-                            .filter(Boolean)
-                            .join('\n\n') ||
-                            flow.steps
+
+                      <div>
+                        <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                          Request Headers
+                        </div>
+                        <div className="p-2 rounded border border-slate-200 bg-slate-50 font-mono text-[10px] text-slate-700 space-y-0.5">
+                          <div className="truncate">
+                            <span className="text-slate-400">Authorization:</span> {authHeaderPreview}
+                          </div>
+                          <div className="truncate">
+                            <span className="text-slate-400">X-Correlation-Id:</span>{' '}
+                            {executionResult?.correlationId || 'Auto-generated by Gateway'}
+                          </div>
+                          {flow.defaultHeaders?.['Idempotency-Key'] && (
+                            <div className="truncate">
+                              <span className="text-slate-400">Idempotency-Key:</span> {idempotencyKey}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                          {activeInspectedNode === 'postgres'
+                            ? 'SQL Queries thực thi xuống Database'
+                            : activeInspectedNode === 'redis'
+                            ? 'Redis Command (Cache / RateLimit)'
+                            : activeInspectedNode === 'kafka'
+                            ? 'Kafka Event Topic / Consumer'
+                            : 'DTO JSON Body / Đầu vào xử lý'}
+                        </div>
+                        {activeInspectedNode === 'postgres' || activeInspectedNode === 'redis' || activeInspectedNode === 'kafka' ? (
+                          <pre className="p-2 rounded bg-slate-900 text-orange-300 font-mono text-[10px] overflow-x-auto max-h-44 whitespace-pre-wrap">
+                            {inspectedSteps
                               .map((s) => s.sqlOrOperation)
                               .filter(Boolean)
                               .join('\n\n') ||
-                            '-- Không có truy vấn SQL trực tiếp'}
-                        </pre>
-                      ) : flow.method === 'GET' && !bodyText ? (
-                        <div className="p-2 rounded bg-slate-50 border border-slate-200 font-mono text-[10.5px] text-slate-500 italic">
-                          GET request không có Body JSON (truyền qua URL / Query Params).
-                        </div>
-                      ) : (
-                        <pre className="p-2 rounded bg-slate-900 text-emerald-300 font-mono text-[10px] overflow-x-auto max-h-40">
-                          {bodyText || '{}'}
-                        </pre>
-                      )}
+                              flow.steps
+                                .map((s) => s.sqlOrOperation)
+                                .filter(Boolean)
+                                .join('\n\n') ||
+                              inspectedMeta.subtitle}
+                          </pre>
+                        ) : flow.method === 'GET' && !bodyText ? (
+                          <div className="p-2 rounded bg-slate-50 border border-slate-200 font-mono text-[10.5px] text-slate-500 italic">
+                            GET request không có Body JSON (truyền qua URL / Query Params).
+                          </div>
+                        ) : (
+                          <pre className="p-2 rounded bg-slate-900 text-emerald-300 font-mono text-[10px] overflow-x-auto max-h-44">
+                            {bodyText || '{}'}
+                          </pre>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {inspectorTab === 'response' && (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <Terminal className="h-3.5 w-3.5 text-emerald-600" />
-                        <span
-                          className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-extrabold ${
-                            (executionResult?.status ?? flow.simulatedResponse.status) < 400
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-rose-100 text-rose-800'
-                          }`}
-                        >
-                          HTTP {executionResult?.status ?? flow.simulatedResponse.status}
-                        </span>
-                        <span className="text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                          {executionResult ? executionResult.mode.toUpperCase() : 'MẪU MÔ PHỎNG'}
+                  {inspectorTab === 'response' && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Terminal className="h-3.5 w-3.5 text-emerald-600" />
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-extrabold ${
+                              (executionResult?.status ?? flow.simulatedResponse.status) < 400
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-rose-100 text-rose-800'
+                            }`}
+                          >
+                            HTTP {executionResult?.status ?? flow.simulatedResponse.status}
+                          </span>
+                          <span className="text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                            {executionResult ? executionResult.mode.toUpperCase() : 'MẪU MÔ PHỎNG'}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          {executionResult ? `${executionResult.durationMs}ms` : `~${flow.steps.reduce((a, s) => a + s.durationMs, 0)}ms`}
                         </span>
                       </div>
-                      <span className="text-[10px] font-mono text-slate-500">
-                        {executionResult ? `${executionResult.durationMs}ms` : `~${flow.steps.reduce((a, s) => a + s.durationMs, 0)}ms`}
-                      </span>
+
+                      <pre className="p-2.5 rounded bg-slate-900 text-emerald-300 font-mono text-[10px] overflow-auto max-h-52">
+                        {JSON.stringify(executionResult?.data ?? flow.simulatedResponse.body, null, 2)}
+                      </pre>
+
+                      <button
+                        type="button"
+                        onClick={onExecute}
+                        disabled={executionStatus === 'running'}
+                        className="w-full py-1.5 rounded bg-[#154296] hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-extrabold uppercase flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Send className="h-3 w-3" />
+                        <span>
+                          {executionStatus === 'running'
+                            ? 'Đang gửi Request...'
+                            : 'Gửi Request & Cập nhật Response'}
+                        </span>
+                      </button>
                     </div>
-
-                    <pre className="p-2.5 rounded bg-slate-900 text-emerald-300 font-mono text-[10px] overflow-auto max-h-44">
-                      {JSON.stringify(executionResult?.data ?? flow.simulatedResponse.body, null, 2)}
-                    </pre>
-
-                    <button
-                      type="button"
-                      onClick={onExecute}
-                      disabled={executionStatus === 'running'}
-                      className="w-full py-1.5 rounded bg-[#154296] hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-extrabold uppercase flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Send className="h-3 w-3" />
-                      <span>
-                        {executionStatus === 'running'
-                          ? 'Đang gửi Request...'
-                          : 'Gửi Request & Cập nhật Response'}
-                      </span>
-                    </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
+
+              {/* Bottom-Right Resize Corner Grip Handle */}
+              {!cardMaximized && (
+                <div
+                  onPointerDown={handleStartCardResize}
+                  className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 text-slate-400 hover:text-[#154296]"
+                  title="Kéo để thay đổi kích thước bảng"
+                >
+                  <svg viewBox="0 0 12 12" className="w-3 h-3">
+                    <line x1="3" y1="11" x2="11" y2="3" stroke="currentColor" strokeWidth="1.5" />
+                    <line x1="7" y1="11" x2="11" y2="7" stroke="currentColor" strokeWidth="1.5" />
+                  </svg>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Fullscreen / Focus-Mode Floating Playback & Speed Dock */}
+          {(isFocusMode || isFullscreen || !showPacketStream) && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className={`absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border shadow-lg backdrop-blur-xs ${
+                !showPacketStream && !isFullscreen ? 'bottom-8' : 'bottom-3'
+              } ${
+                darkMode
+                  ? 'bg-slate-900/95 border-blue-500/60 text-slate-100'
+                  : 'bg-white/95 border-blue-300 text-slate-800'
+              }`}
+            >
+              <select
+                value={speedMultiplier}
+                onChange={(e) => onChangeSpeed(Number(e.target.value) as SpeedMultiplier)}
+                className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-mono font-bold cursor-pointer"
+                title="Chọn tốc độ chạy (0.25x - 5x)"
+              >
+                {SPEED_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={onStepBack}
+                disabled={currentStepIndex <= 0}
+                className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer"
+                title="Lùi 1 bước"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={onExecute}
+                disabled={isPlaying}
+                className="px-3.5 py-1 rounded bg-[#154296] hover:bg-blue-700 disabled:opacity-65 text-white text-[11px] font-extrabold uppercase flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                {isPlaying ? <Pause className="h-3 w-3 animate-pulse" /> : <Play className="h-3 w-3 fill-current" />}
+                <span>{isPlaying ? 'ĐANG CHẠY' : 'RUN LUỒNG'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onStepForward}
+                disabled={currentStepIndex >= flow.steps.length - 1}
+                className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 text-[11px] font-extrabold uppercase cursor-pointer"
+                title="Tiến 1 bước"
+              >
+                BƯỚC
+              </button>
+
+              <button
+                type="button"
+                onClick={onReset}
+                className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+                title="Đặt lại từ đầu"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
           {/* Pan, Drag & Zoom Hint Pill (Bottom-Left) */}
-          <div className="pointer-events-none hidden sm:flex absolute bottom-2.5 left-3 z-20 items-center gap-1.5 px-2.5 py-1 rounded border border-slate-200/90 bg-white/85 backdrop-blur-xs text-[10px] font-semibold text-slate-500 shadow-2xs">
-            <Move className="h-3 w-3 text-[#154296]" />
-            <span>Kéo thả từng Item hoặc nền • Click Item để xem chi tiết • Cuộn chuột để thu/phóng</span>
+          <div
+            className={`pointer-events-none absolute bottom-2.5 left-3 z-20 items-center gap-1.5 px-2.5 py-1 rounded border border-slate-200/90 bg-white/85 backdrop-blur-xs text-[10px] font-semibold text-slate-500 shadow-2xs max-w-[320px] ${
+              isFocusMode || isFullscreen || !showPacketStream ? 'hidden xl:flex' : 'hidden sm:flex'
+            }`}
+          >
+            <Move className="h-3 w-3 text-[#154296] shrink-0" />
+            <span className="truncate">{topology.layoutTitle} • Kéo thả Node hoặc bảng Inspector</span>
           </div>
 
           {/* Floating Zoom & Layout Reset Controls (Bottom-Right) */}
@@ -1120,10 +1318,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
         </div>
       ) : (
         /* VIEW 2: UML SEQUENCE DIAGRAM (ZOOMABLE + SCROLLABLE) */
-        <div
-          onWheel={handleWheelZoom}
-          className="relative flex-1 overflow-auto p-4"
-        >
+        <div onWheel={handleWheelZoom} className="relative flex-1 overflow-auto p-4">
           <div
             style={{
               transform: `scale(${zoom})`,
@@ -1133,12 +1328,20 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
             className="min-w-[680px] transition-transform duration-100"
           >
             <div className="grid grid-cols-6 gap-2 text-center mb-3">
-              {['Frontend', 'Gateway :8081', 'Security', 'Controller', 'Service', 'DB / Kafka'].map((col) => (
+              {[
+                { label: 'Frontend', Icon: Laptop },
+                { label: 'Gateway :8081', Icon: ShieldCheck },
+                { label: 'Security', Icon: Lock },
+                { label: 'Controller', Icon: Server },
+                { label: 'Service', Icon: Cpu },
+                { label: 'DB / Kafka', Icon: Database },
+              ].map(({ label, Icon }) => (
                 <div
-                  key={col}
-                  className="py-1.5 px-2 rounded border border-blue-300 bg-blue-50 text-[#154296] text-[11px] font-extrabold font-mono"
+                  key={label}
+                  className="py-1.5 px-2 rounded border border-blue-300 bg-blue-50 text-[#154296] text-[11px] font-extrabold font-mono flex items-center justify-center gap-1.5"
                 >
-                  {col}
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{label}</span>
                 </div>
               ))}
             </div>
@@ -1183,7 +1386,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
         </div>
       )}
 
-      {/* ── FLOATING EDGE RESTORE TABS (Thẻ đóng/mở khi Panel bị ẩn) ── */}
+      {/* ── FLOATING EDGE RESTORE TABS ── */}
       {!showSidebar && (
         <button
           type="button"
@@ -1226,5 +1429,243 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
         </button>
       )}
     </div>
+  );
+};
+
+interface BlueprintNodeShapeProps {
+  node: DiagramNodeConfig;
+  stroke: string;
+  fillTint: string;
+  fillLight: string;
+  faceBright: string;
+  labelColor: string;
+  subLabelColor: string;
+  isActiveOrInspected: boolean;
+}
+
+const BlueprintNodeShape: React.FC<BlueprintNodeShapeProps> = ({
+  node,
+  stroke,
+  fillTint,
+  fillLight,
+  faceBright,
+  labelColor,
+  subLabelColor,
+  isActiveOrInspected,
+}) => {
+  const center = NODE_CENTER_META[node.id];
+
+  return (
+    <>
+      {isActiveOrInspected && (
+        <ellipse
+          cx={center.dx}
+          cy={center.dy + 6}
+          rx={center.radius + 14}
+          ry={Math.round(center.radius * 0.72)}
+          fill="rgba(37, 99, 235, 0.12)"
+          stroke="#2563eb"
+          strokeDasharray="4 3"
+        />
+      )}
+
+      {/* 1. FRONTEND LAPTOP */}
+      {node.id === 'frontend' && (
+        <>
+          <polygon points="24,0 78,-20 78,24 24,44" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="29,5 73,-12 73,19 29,36" fill={fillTint} stroke={stroke} strokeWidth="1" />
+          <circle cx="34" cy="7" r="1.4" fill="#ef4444" />
+          <circle cx="39" cy="5" r="1.4" fill="#f59e0b" />
+          <circle cx="44" cy="3" r="1.4" fill="#10b981" />
+          <line x1="34" y1="15" x2="62" y2="5" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
+          <line x1="34" y1="22" x2="54" y2="14" stroke={stroke} strokeWidth="1.2" strokeLinecap="round" opacity="0.7" />
+          <polygon points="24,44 78,24 106,40 52,60" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="24,44 52,60 52,66 24,50" fill={fillTint} stroke={stroke} strokeWidth="1.5" />
+          <polygon points="52,60 106,40 106,46 52,66" fill={fillTint} stroke={stroke} strokeWidth="1.5" />
+        </>
+      )}
+
+      {/* 2. API GATEWAY ROUTER CHASSIS */}
+      {node.id === 'gateway' && (
+        <>
+          <polygon points="6,24 44,8 82,24 44,40" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="6,24 44,40 44,54 6,38" fill={fillTint} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="44,40 82,24 82,38 44,54" fill={faceBright} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <path d="M 30 24 L 58 24 M 52 20 L 58 24 L 52 28" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+          <rect x="14" y="33" width="4.5" height="3.5" rx="0.7" fill="#10b981" />
+          <rect x="21" y="36" width="4.5" height="3.5" rx="0.7" fill="#2563eb" />
+          <rect x="28" y="39" width="4.5" height="3.5" rx="0.7" fill="#f59e0b" />
+        </>
+      )}
+
+      {/* 3. SECURITY SHIELD & LOCK */}
+      {node.id === 'security' && (
+        <>
+          <polygon points="10,44 42,30 74,44 42,58" fill={fillTint} stroke={stroke} strokeWidth="1.6" />
+          <path
+            d="M 42 -4 L 62 5 L 62 22 C 62 34 52 43 42 47 C 32 43 22 34 22 22 L 22 5 Z"
+            fill={fillLight}
+            stroke={stroke}
+            strokeWidth="2.1"
+            strokeLinejoin="round"
+          />
+          <rect x="34" y="21" width="16" height="12" rx="2" fill={faceBright} stroke="#059669" strokeWidth="1.7" />
+          <path d="M 37 21 L 37 16 A 5 5 0 0 1 47 16 L 47 21" fill="none" stroke="#059669" strokeWidth="1.7" />
+        </>
+      )}
+
+      {/* 4. DTO VALIDATION & REQUEST MAPPING CARD */}
+      {node.id === 'dto' && (
+        <>
+          <polygon points="10,16 52,0 82,18 40,34" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="10,16 40,34 40,46 10,28" fill={fillTint} stroke={stroke} strokeWidth="1.8" strokeLinejoin="round" />
+          <polygon points="40,34 82,18 82,30 40,46" fill={faceBright} stroke={stroke} strokeWidth="1.8" strokeLinejoin="round" />
+          <text x="46" y="20" textAnchor="middle" fontSize="10" fontWeight="900" fontFamily="JetBrains Mono" fill="#d97706">
+            {`{DTO}`}
+          </text>
+          <rect x="28" y="-12" width="36" height="14" rx="4" fill="#059669" />
+          <text x="46" y="-2" textAnchor="middle" fontSize="8" fontWeight="900" fontFamily="JetBrains Mono" fill="#ffffff">
+            @Valid
+          </text>
+        </>
+      )}
+
+      {/* 5. REST CONTROLLER APPLIANCE */}
+      {node.id === 'controller' && (
+        <>
+          <polygon points="8,18 44,2 80,18 44,34" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="8,18 44,34 44,54 8,38" fill={fillTint} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="44,34 80,18 80,38 44,54" fill={faceBright} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <rect x="22" y="-10" width="44" height="16" rx="4" fill="#1d4ed8" />
+          <text x="44" y="1" textAnchor="middle" fontSize="8.5" fontWeight="900" fontFamily="JetBrains Mono" fill="#ffffff">
+            @RestCtrl
+          </text>
+          <circle cx="17" cy="30" r="2.2" fill="#10b981" />
+          <line x1="23" y1="33" x2="36" y2="39" stroke={stroke} strokeWidth="1.8" strokeLinecap="round" />
+        </>
+      )}
+
+      {/* 6. SPRING BOOT SERVICE BACKEND SERVER RACK (3-BLADE TOWER) */}
+      {node.id === 'service' && (
+        <>
+          <polygon points="8,14 46,0 84,14 46,28" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="8,14 46,28 46,80 8,66" fill={fillTint} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="46,28 84,14 84,66 46,80" fill={faceBright} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <line x1="8" y1="32" x2="46" y2="46" stroke={stroke} strokeWidth="1.4" />
+          <line x1="46" y1="46" x2="84" y2="32" stroke={stroke} strokeWidth="1.4" />
+          <line x1="8" y1="49" x2="46" y2="63" stroke={stroke} strokeWidth="1.4" />
+          <line x1="46" y1="63" x2="84" y2="49" stroke={stroke} strokeWidth="1.4" />
+          <circle cx="16" cy="24" r="2" fill="#10b981" />
+          <circle cx="16" cy="41" r="2" fill="#2563eb" />
+          <circle cx="16" cy="58" r="2" fill="#f59e0b" />
+          <line x1="22" y1="26" x2="38" y2="32" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" />
+          <line x1="22" y1="43" x2="38" y2="49" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" />
+          <line x1="22" y1="60" x2="38" y2="66" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" />
+          <rect x="28" y="-12" width="36" height="17" rx="4" fill="#154296" stroke="#ffffff" strokeWidth="1.3" />
+          <text x="46" y="0" textAnchor="middle" fontSize="9.5" fontWeight="900" fontFamily="JetBrains Mono" fill="#ffffff">
+            &lt;/&gt;
+          </text>
+        </>
+      )}
+
+      {/* 7. CROSS-MODULE / LEDGER ISOMETRIC HUB */}
+      {node.id === 'intermodule' && (
+        <>
+          <polygon points="6,24 52,4 98,24 52,44" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="6,24 52,44 52,54 6,34" fill={fillTint} stroke={stroke} strokeWidth="1.8" strokeLinejoin="round" />
+          <polygon points="52,44 98,24 98,34 52,54" fill={faceBright} stroke={stroke} strokeWidth="1.8" strokeLinejoin="round" />
+          <circle cx="37" cy="24" r="4.5" fill={faceBright} stroke={stroke} strokeWidth="1.8" />
+          <circle cx="67" cy="24" r="4.5" fill={faceBright} stroke={stroke} strokeWidth="1.8" />
+          <path d="M 43 24 L 61 24" stroke="#10b981" strokeWidth="2" strokeLinecap="round" />
+        </>
+      )}
+
+      {/* 8. JPA REPOSITORY BRIDGE */}
+      {node.id === 'repository' && (
+        <>
+          <polygon points="8,20 44,6 80,20 44,34" fill={fillLight} stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+          <polygon points="8,20 44,34 44,48 8,34" fill={fillTint} stroke={stroke} strokeWidth="1.8" strokeLinejoin="round" />
+          <polygon points="44,34 80,20 80,34 44,48" fill={faceBright} stroke={stroke} strokeWidth="1.8" strokeLinejoin="round" />
+          <text x="44" y="23" textAnchor="middle" fontSize="9.5" fontWeight="900" fontFamily="JetBrains Mono" fill="#c2410c">
+            JPA/ORM
+          </text>
+          <circle cx="16" cy="31" r="2" fill="#f97316" />
+          <line x1="22" y1="33" x2="36" y2="39" stroke={stroke} strokeWidth="1.6" />
+        </>
+      )}
+
+      {/* 9. POSTGRESQL 3-TIER SQL CYLINDER DATABASE */}
+      {node.id === 'postgres' && (
+        <>
+          <path d="M 12,58 L 12,73 A 34,12 0 0,0 80,73 L 80,58 Z" fill={fillTint} stroke={stroke} strokeWidth="2" />
+          <path d="M 12,38 L 12,55 A 34,12 0 0,0 80,55 L 80,38 Z" fill={faceBright} stroke={stroke} strokeWidth="2" />
+          <path d="M 12,18 L 12,35 A 34,12 0 0,0 80,35 L 80,18 Z" fill={fillTint} stroke={stroke} strokeWidth="2" />
+          <ellipse cx="46" cy="18" rx="34" ry="12" fill={fillLight} stroke={stroke} strokeWidth="2" />
+          <text x="46" y="21.5" textAnchor="middle" fontSize="9.5" fontWeight="900" fontFamily="JetBrains Mono" fill="#c2410c">
+            SQL
+          </text>
+          <circle cx="22" cy="32" r="2" fill="#f97316" />
+          <circle cx="22" cy="52" r="2" fill="#10b981" />
+          <circle cx="22" cy="70" r="2" fill="#2563eb" />
+        </>
+      )}
+
+      {/* 10. REDIS IN-MEMORY CACHE + LIGHTNING */}
+      {node.id === 'redis' && (
+        <>
+          <path d="M 12,24 L 12,52 A 30,11 0 0,0 72,52 L 72,24 Z" fill="#fef2f2" stroke="#dc2626" strokeWidth="2" />
+          <ellipse cx="42" cy="24" rx="30" ry="11" fill="#fee2e2" stroke="#dc2626" strokeWidth="2" />
+          <polygon
+            points="44,18 35,34 42,34 38,50 51,32 43,32"
+            fill="#fef3c7"
+            stroke="#d97706"
+            strokeWidth="1.6"
+            strokeLinejoin="round"
+          />
+        </>
+      )}
+
+      {/* 11. KAFKA ASYNC EVENT BUS CLUSTER */}
+      {node.id === 'kafka' && (
+        <>
+          <path
+            d="M 24,62 C 8,62 2,50 8,38 C 10,25 24,19 38,24 C 46,8 74,8 84,25 C 100,22 112,34 108,49 C 112,59 102,67 90,67 L 28,67 Z"
+            fill="#f5f3ff"
+            stroke="#7c3aed"
+            strokeWidth="2.1"
+            strokeLinejoin="round"
+          />
+          <line x1="42" y1="42" x2="68" y2="32" stroke="#7c3aed" strokeWidth="1.8" />
+          <line x1="42" y1="42" x2="68" y2="42" stroke="#7c3aed" strokeWidth="1.8" />
+          <line x1="42" y1="42" x2="68" y2="52" stroke="#7c3aed" strokeWidth="1.8" />
+          <circle cx="42" cy="42" r="5" fill="#ffffff" stroke="#7c3aed" strokeWidth="2" />
+          <circle cx="70" cy="32" r="3.8" fill="#ffffff" stroke="#7c3aed" strokeWidth="1.8" />
+          <circle cx="70" cy="42" r="3.8" fill="#ffffff" stroke="#7c3aed" strokeWidth="1.8" />
+          <circle cx="70" cy="52" r="3.8" fill="#ffffff" stroke="#7c3aed" strokeWidth="1.8" />
+        </>
+      )}
+
+      {/* Node Title + Subtitle */}
+      <text
+        x={center.dx}
+        y={node.id === 'service' ? 98 : node.id === 'postgres' ? 102 : node.id === 'frontend' ? 84 : 76}
+        textAnchor="middle"
+        fontSize="11.5"
+        fontWeight="800"
+        fill={labelColor}
+      >
+        {node.title}
+      </text>
+      <text
+        x={center.dx}
+        y={node.id === 'service' ? 113 : node.id === 'postgres' ? 117 : node.id === 'frontend' ? 98 : 90}
+        textAnchor="middle"
+        fontSize="9.5"
+        fontFamily="JetBrains Mono"
+        fill={subLabelColor}
+      >
+        {node.subtitle}
+      </text>
+    </>
   );
 };

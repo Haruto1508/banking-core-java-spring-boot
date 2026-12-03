@@ -1,5 +1,19 @@
 import React, { useState } from 'react';
-import { CheckCircle2, FileCode2, PanelRightClose, RotateCcw, Send, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  Cpu,
+  Database,
+  FileCode2,
+  Globe,
+  HardDrive,
+  Layers,
+  PanelRightClose,
+  RotateCcw,
+  Send,
+  Server,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
 import type { BackendFlowOption, NodeId } from '../data/backendFlows';
 
 export interface ExecutionResult {
@@ -78,8 +92,9 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
           darkMode ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-slate-50/70'
         }`}
       >
-        <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#154296] dark:text-blue-400 truncate">
-          Tổng Quan Luồng
+        <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#154296] dark:text-blue-400 truncate flex items-center gap-1.5">
+          <Cpu className="h-3.5 w-3.5 shrink-0" />
+          <span>Tổng Quan Luồng</span>
         </h2>
         <div className="flex items-center gap-1">
           {(['overview', 'request', 'response'] as const).map((tKey) => (
@@ -145,15 +160,15 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
 
             {/* Specification Key-Value Table matching screenshot */}
             <div className={`border-t divide-y text-xs ${darkMode ? 'border-slate-800 divide-slate-800' : 'border-slate-200 divide-slate-200'}`}>
-              <SpecRow label="CỔNG / ROUTE" value="8081 (Gateway) → 8080 (Core)" />
-              <SpecRow label="CONTROLLER" value={flow.nodeMeta.controllerFile} mono />
-              <SpecRow label="SERVICE" value={flow.nodeMeta.serviceFile} mono />
+              <SpecRow icon={Globe} label="CỔNG / ROUTE" value="8081 (Gateway) → 8080 (Core)" />
+              <SpecRow icon={Server} label="CONTROLLER" value={flow.nodeMeta.controllerFile} mono />
+              <SpecRow icon={Cpu} label="SERVICE" value={flow.nodeMeta.serviceFile} mono />
               {flow.nodeMeta.intermoduleFile && (
-                <SpecRow label="CROSS-MODULE" value={flow.nodeMeta.intermoduleFile} mono />
+                <SpecRow icon={Layers} label="CROSS-MODULE" value={flow.nodeMeta.intermoduleFile} mono />
               )}
-              <SpecRow label="REPOSITORY" value={flow.nodeMeta.repositoryFile} mono />
-              <SpecRow label="BẢNG DATABASE" value={flow.nodeMeta.dbTables.join(', ')} mono />
-              <SpecRow label="QUYỀN TRUY CẬP" value={flow.requiredRole} />
+              <SpecRow icon={HardDrive} label="REPOSITORY" value={flow.nodeMeta.repositoryFile} mono />
+              <SpecRow icon={Database} label="BẢNG DATABASE" value={flow.nodeMeta.dbTables.join(', ')} mono />
+              <SpecRow icon={ShieldCheck} label="QUYỀN TRUY CẬP" value={flow.requiredRole} />
             </div>
 
             {/* Active Node / Step Code Box */}
@@ -316,10 +331,16 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
   );
 };
 
-const SpecRow: React.FC<{ label: string; value: string; mono?: boolean }> = ({ label, value, mono }) => (
+const SpecRow: React.FC<{
+  icon?: React.ComponentType<{ className?: string }>;
+  label: string;
+  value: string;
+  mono?: boolean;
+}> = ({ icon: Icon, label, value, mono }) => (
   <div className="py-2 grid grid-cols-12 gap-2 items-start">
-    <div className="col-span-5 text-[10px] font-extrabold text-slate-400 uppercase tracking-wide pt-0.5">
-      {label}
+    <div className="col-span-5 text-[10px] font-extrabold text-slate-400 uppercase tracking-wide pt-0.5 flex items-center gap-1.5">
+      {Icon && <Icon className="h-3 w-3 text-[#154296] dark:text-blue-400 shrink-0" />}
+      <span className="truncate">{label}</span>
     </div>
     <div className={`col-span-7 text-xs font-semibold break-all ${mono ? 'font-mono text-[11px]' : ''}`}>
       {value}
