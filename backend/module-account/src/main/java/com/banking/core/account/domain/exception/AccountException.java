@@ -13,6 +13,18 @@ public class AccountException extends BankingException {
     }
 
     public AccountException(ErrorCode errorCode) {
-        super(errorCode, errorCode.name());
+        super(errorCode);
+    }
+
+    private AccountException(ErrorCode errorCode, String messageKey, Object[] messageArgs) {
+        super(errorCode, messageKey, messageArgs);
+    }
+
+    /**
+     * Creates an AccountException backed by a parameterized i18n message code.
+     */
+    public static AccountException withMessageCode(
+            ErrorCode errorCode, String messageKey, Object... args) {
+        return new AccountException(errorCode, messageKey, args);
     }
 }

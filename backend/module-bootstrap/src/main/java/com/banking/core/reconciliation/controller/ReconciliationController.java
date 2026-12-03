@@ -42,8 +42,8 @@ public class ReconciliationController {
     @PreAuthorize("hasRole('ADMIN')")
     public ApiResponse<ReconciliationResponse> reconcileAccount(@PathVariable UUID accountId) {
         AccountSummaryDto account = accountApi.findAccountById(accountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found: " + accountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_id", accountId));
 
         BigDecimal ledgerBalance = ledgerApi.calculateLedgerBalance(accountId);
         BigDecimal discrepancy = account.balance().subtract(ledgerBalance);

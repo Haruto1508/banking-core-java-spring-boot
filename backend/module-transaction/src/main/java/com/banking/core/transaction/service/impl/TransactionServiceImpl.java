@@ -211,12 +211,12 @@ public class TransactionServiceImpl implements TransactionService {
     @Transactional
     public TransactionResponse reverse(UUID transactionId, ReverseTransactionRequest request, UUID adminUserId) {
         Transaction original = transactionRepository.findById(transactionId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.RESOURCE_NOT_FOUND, "Transaction not found: " + transactionId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.RESOURCE_NOT_FOUND, "error.transaction.not_found.by_id", transactionId));
 
         if (original.getTransactionType() == TransactionType.REVERSAL) {
-            throw new TransactionException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Cannot reverse a reversal transaction");
+            throw TransactionException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD, "error.transaction.reverse.cannot_reverse_reversal");
         }
 
         // Transitions original status from SUCCESS -> REVERSED (throws if already reversed or failed)
@@ -235,8 +235,10 @@ public class TransactionServiceImpl implements TransactionService {
             }
             case DEPOSIT -> accountApi.debitAccount(original.getTargetAccountId(), amount, currency);
             case WITHDRAWAL -> accountApi.creditAccount(original.getSourceAccountId(), amount, currency);
-            default -> throw new TransactionException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Unsupported transaction type for reversal: " + original.getTransactionType());
+            default -> throw TransactionException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD,
+                    "error.transaction.reverse.unsupported_type",
+                    original.getTransactionType());
         }
 
         Transaction reversalTxn = Transaction.builder()
@@ -292,12 +294,12 @@ public class TransactionServiceImpl implements TransactionService {
         accountApi.lockAccountsInOrder(sourceAccountId, targetAccountId);
 
         AccountSummaryDto sourceAccount = accountApi.findAccountById(sourceAccountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Source account not found: " + sourceAccountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.transaction.source_not_found", sourceAccountId));
 
         AccountSummaryDto targetAccount = accountApi.findAccountById(targetAccountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Target account not found: " + targetAccountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.transaction.target_not_found", targetAccountId));
 
         // IDOR protection: CUSTOMER may only transfer out of their own account
         if (requesterRole == Role.CUSTOMER) {
@@ -373,16 +375,17 @@ public class TransactionServiceImpl implements TransactionService {
 
     private AccountSummaryDto resolveSystemVaultAccount() {
         return accountApi.findAccountByNumber(BankingConstants.SYSTEM_VAULT_ACCOUNT_NUMBER)
-                .orElseThrow(() -> new TransactionException(
+                .orElseThrow(() -> TransactionException.withMessageCode(
                         ErrorCode.INTERNAL_SERVER_ERROR,
-                        "System Vault account (" + BankingConstants.SYSTEM_VAULT_ACCOUNT_NUMBER + ") is not configured"));
+                        "error.transaction.vault_not_configured",
+                        BankingConstants.SYSTEM_VAULT_ACCOUNT_NUMBER));
     }
 
     private void verifyAccountOwnershipForCustomer(AccountSummaryDto account, UUID requesterUserId) {
         CustomerSummaryDto ownCustomer = customerApi.findCustomerByUserId(requesterUserId)
-                .orElseThrow(() -> new AccessDeniedException("No customer profile linked to current user"));
+                .orElseThrow(() -> new AccessDeniedException("error.auth.access_denied.no_customer_profile"));
         if (!ownCustomer.id().equals(account.customerId())) {
-            throw new AccessDeniedException("Customers can only operate on their own accounts");
+            throw new AccessDeniedException("error.auth.access_denied.customer_only_accounts");
         }
     }
 
@@ -395,8 +398,8 @@ public class TransactionServiceImpl implements TransactionService {
                 return candidate;
             }
         }
-        throw new TransactionException(ErrorCode.INTERNAL_SERVER_ERROR,
-                "Could not generate a unique transaction reference");
+        throw TransactionException.withMessageCode(
+                ErrorCode.INTERNAL_SERVER_ERROR, "error.transaction.ref_generation_failed");
     }
 
     private TransactionResponse mapToResponse(Transaction txn) {

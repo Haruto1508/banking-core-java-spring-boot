@@ -112,9 +112,11 @@ public class Account extends BaseAuditEntity {
 
         BigDecimal newBalance = this.balance.subtract(amount);
         if (newBalance.compareTo(BigDecimal.ZERO) < 0) {
-            throw new InsufficientBalanceException(
-                    "Insufficient balance on account " + this.accountNumber +
-                    ": available=" + this.balance + ", requested=" + amount);
+            throw InsufficientBalanceException.withMessageCode(
+                    "error.account.insufficient_balance.detail",
+                    this.accountNumber,
+                    this.balance,
+                    amount);
         }
         this.balance = newBalance;
     }
@@ -142,8 +144,8 @@ public class Account extends BaseAuditEntity {
      */
     public void freeze() {
         if (this.status != AccountStatus.ACTIVE) {
-            throw new AccountException(ErrorCode.ACCOUNT_CLOSED,
-                    "Only an ACTIVE account can be frozen; current status: " + this.status);
+            throw AccountException.withMessageCode(
+                    ErrorCode.ACCOUNT_CLOSED, "error.account.freeze.invalid_status", this.status);
         }
         this.status = AccountStatus.FROZEN;
     }
@@ -155,8 +157,8 @@ public class Account extends BaseAuditEntity {
      */
     public void unfreeze() {
         if (this.status != AccountStatus.FROZEN) {
-            throw new AccountException(ErrorCode.ACCOUNT_CLOSED,
-                    "Only a FROZEN account can be unfrozen; current status: " + this.status);
+            throw AccountException.withMessageCode(
+                    ErrorCode.ACCOUNT_CLOSED, "error.account.unfreeze.invalid_status", this.status);
         }
         this.status = AccountStatus.ACTIVE;
     }
@@ -172,11 +174,14 @@ public class Account extends BaseAuditEntity {
      */
     public void close() {
         if (this.status == AccountStatus.CLOSED) {
-            throw new AccountException(ErrorCode.ACCOUNT_CLOSED, "Account is already closed");
+            throw AccountException.withMessageCode(
+                    ErrorCode.ACCOUNT_CLOSED, "error.account.close.already_closed");
         }
         if (this.balance.compareTo(BigDecimal.ZERO) != 0) {
-            throw new AccountException(ErrorCode.ACCOUNT_HAS_REMAINING_BALANCE,
-                    "Account balance must be zero before closing; current balance: " + this.balance);
+            throw AccountException.withMessageCode(
+                    ErrorCode.ACCOUNT_HAS_REMAINING_BALANCE,
+                    "error.account.close.non_zero_balance",
+                    this.balance);
         }
         this.status = AccountStatus.CLOSED;
     }
@@ -193,10 +198,16 @@ public class Account extends BaseAuditEntity {
      */
     private void assertActive(String operation) {
         switch (this.status) {
-            case FROZEN -> throw new AccountException(ErrorCode.ACCOUNT_FROZEN,
-                    "Cannot " + operation + " a FROZEN account: " + this.accountNumber);
-            case CLOSED -> throw new AccountException(ErrorCode.ACCOUNT_CLOSED,
-                    "Cannot " + operation + " a CLOSED account: " + this.accountNumber);
+            case FROZEN -> throw AccountException.withMessageCode(
+                    ErrorCode.ACCOUNT_FROZEN,
+                    "error.account.operation.frozen",
+                    operation,
+                    this.accountNumber);
+            case CLOSED -> throw AccountException.withMessageCode(
+                    ErrorCode.ACCOUNT_CLOSED,
+                    "error.account.operation.closed",
+                    operation,
+                    this.accountNumber);
             default -> { /* ACTIVE — proceed */ }
         }
     }

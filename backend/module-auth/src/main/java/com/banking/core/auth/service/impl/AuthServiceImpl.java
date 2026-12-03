@@ -58,10 +58,10 @@ public class AuthServiceImpl implements AuthService {
     @Transactional
     public AuthResponse register(RegisterRequest request) {
         if (userRepository.existsByUsername(request.username())) {
-            throw new AuthException(ErrorCode.USER_ALREADY_EXISTS, "Username is already taken");
+            throw AuthException.withMessageCode(ErrorCode.USER_ALREADY_EXISTS, "error.auth.username_taken");
         }
         if (userRepository.existsByEmail(request.email())) {
-            throw new AuthException(ErrorCode.USER_ALREADY_EXISTS, "Email is already registered");
+            throw AuthException.withMessageCode(ErrorCode.USER_ALREADY_EXISTS, "error.auth.email_registered");
         }
 
         // Public self-registration always assigns CUSTOMER role to prevent privilege escalation
@@ -91,7 +91,7 @@ public class AuthServiceImpl implements AuthService {
                 .orElseThrow(() -> new AuthException(ErrorCode.INVALID_CREDENTIALS));
 
         if (user.getStatus() == UserStatus.DISABLED) {
-            throw new AuthException(ErrorCode.ACCESS_DENIED, "User account is disabled");
+            throw AuthException.withMessageCode(ErrorCode.ACCESS_DENIED, "error.auth.account_disabled");
         }
 
         if (user.isCurrentlyLocked(now)) {
@@ -139,20 +139,20 @@ public class AuthServiceImpl implements AuthService {
         if (existingToken.isRevoked()) {
             log.warn("Revoked refresh token reuse detected for user id={}. Revoking all sessions.", existingToken.getUserId());
             refreshTokenRepository.revokeAllByUserId(existingToken.getUserId());
-            throw new AuthException(ErrorCode.INVALID_TOKEN, "Refresh token was already revoked");
+            throw AuthException.withMessageCode(ErrorCode.INVALID_TOKEN, "error.auth.refresh_token_revoked");
         }
 
         if (existingToken.isExpired(now)) {
             existingToken.revoke();
             refreshTokenRepository.save(existingToken);
-            throw new AuthException(ErrorCode.INVALID_TOKEN, "Refresh token has expired");
+            throw AuthException.withMessageCode(ErrorCode.INVALID_TOKEN, "error.auth.refresh_token_expired");
         }
 
         User user = userRepository.findById(existingToken.getUserId())
-                .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND, "User not found"));
+                .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND));
 
         if (user.getStatus() != UserStatus.ACTIVE) {
-            throw new AuthException(ErrorCode.ACCESS_DENIED, "User account is not active");
+            throw AuthException.withMessageCode(ErrorCode.ACCESS_DENIED, "error.auth.account_not_active");
         }
 
         // Rotate refresh token: revoke old one and issue a fresh pair
@@ -177,7 +177,7 @@ public class AuthServiceImpl implements AuthService {
     @Transactional(readOnly = true)
     public UserProfileResponse getCurrentUserProfile(UUID userId) {
         User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND, "User not found"));
+                .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND));
         return toProfileResponse(user);
     }
 
@@ -185,7 +185,7 @@ public class AuthServiceImpl implements AuthService {
     @Transactional
     public void unlockUser(UUID userId) {
         User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND, "User not found"));
+                .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND));
         user.unlock();
         userRepository.save(user);
         log.info("Administratively unlocked user id={}", userId);

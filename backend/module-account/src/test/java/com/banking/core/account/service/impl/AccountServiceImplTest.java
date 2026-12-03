@@ -114,7 +114,7 @@ class AccountServiceImplTest {
         // Act & Assert
         assertThatThrownBy(() -> accountService.openAccount(request, userId, Role.STAFF))
                 .isInstanceOf(AccountException.class)
-                .hasMessageContaining("inactive");
+                .hasFieldOrPropertyWithValue("resolvedMessageKey", "error.customer.inactive_for_account");
         verify(accountRepository, never()).save(any());
     }
 
@@ -129,7 +129,7 @@ class AccountServiceImplTest {
         // Act & Assert
         assertThatThrownBy(() -> accountService.openAccount(request, userId, Role.ADMIN))
                 .isInstanceOf(AccountException.class)
-                .hasMessageContaining("SYSTEM");
+                .hasFieldOrPropertyWithValue("resolvedMessageKey", "error.account.system_type_reserved");
         verify(accountRepository, never()).save(any());
     }
 

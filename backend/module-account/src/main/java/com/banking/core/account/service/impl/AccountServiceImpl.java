@@ -62,12 +62,12 @@ public class AccountServiceImpl implements AccountService {
 
         // Verify customer exists and is ACTIVE
         CustomerSummaryDto customerSummary = customerApi.findCustomerById(customerId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.CUSTOMER_NOT_FOUND, "Customer not found: " + customerId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.CUSTOMER_NOT_FOUND, "error.customer.not_found.by_id", customerId));
 
         if (!customerApi.isCustomerActive(customerId)) {
-            throw new AccountException(ErrorCode.CUSTOMER_INVALID_STATUS,
-                    "Cannot open an account for an inactive customer");
+            throw AccountException.withMessageCode(
+                    ErrorCode.CUSTOMER_INVALID_STATUS, "error.customer.inactive_for_account");
         }
 
         // IDOR: CUSTOMER role can only open an account for themselves
@@ -75,8 +75,8 @@ public class AccountServiceImpl implements AccountService {
 
         // SYSTEM account type is reserved for internal use
         if (request.accountType() == AccountType.SYSTEM) {
-            throw new AccountException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Account type SYSTEM is reserved and cannot be opened via this endpoint");
+            throw AccountException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD, "error.account.system_type_reserved");
         }
 
         String accountNumber = generateUniqueAccountNumber();
@@ -122,10 +122,10 @@ public class AccountServiceImpl implements AccountService {
         if (requesterRole == Role.CUSTOMER) {
             // Resolve the customer linked to the authenticated user
             CustomerSummaryDto ownCustomer = customerApi.findCustomerByUserId(requesterUserId)
-                    .orElseThrow(() -> new ResourceNotFoundException(
-                            ErrorCode.CUSTOMER_NOT_FOUND, "No customer profile linked to current user"));
+                    .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                            ErrorCode.CUSTOMER_NOT_FOUND, "error.customer.no_profile_linked"));
             if (!ownCustomer.id().equals(customerId)) {
-                throw new AccessDeniedException("Customers can only view their own accounts");
+                throw new AccessDeniedException("error.auth.access_denied.customer_only_view_accounts");
             }
         }
 
@@ -182,8 +182,8 @@ public class AccountServiceImpl implements AccountService {
     @Transactional(readOnly = true)
     public AccountResponse lookupByAccountNumber(String accountNumber) {
         Account account = accountRepository.findByAccountNumber(accountNumber.trim())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found with number: " + accountNumber));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_number", accountNumber));
         return mapToAccountResponse(account);
     }
 
@@ -208,8 +208,8 @@ public class AccountServiceImpl implements AccountService {
      */
     private Account findAccountOrThrow(UUID accountId) {
         return accountRepository.findById(accountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found: " + accountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_id", accountId));
     }
 
     /**
@@ -219,7 +219,7 @@ public class AccountServiceImpl implements AccountService {
             CustomerSummaryDto customer, UUID requesterUserId, Role requesterRole) {
         if (requesterRole == Role.CUSTOMER) {
             if (customer.userId() == null || !customer.userId().equals(requesterUserId)) {
-                throw new AccessDeniedException("Customers can only open accounts for themselves");
+                throw new AccessDeniedException("error.auth.access_denied.customer_only_open_accounts");
             }
         }
     }
@@ -231,9 +231,9 @@ public class AccountServiceImpl implements AccountService {
     private void verifyAccountAccessIfCustomerRole(Account account, UUID requesterUserId, Role requesterRole) {
         if (requesterRole == Role.CUSTOMER) {
             CustomerSummaryDto ownCustomer = customerApi.findCustomerByUserId(requesterUserId)
-                    .orElseThrow(() -> new AccessDeniedException("No customer profile linked to current user"));
+                    .orElseThrow(() -> new AccessDeniedException("error.auth.access_denied.no_customer_profile"));
             if (!ownCustomer.id().equals(account.getCustomerId())) {
-                throw new AccessDeniedException("Customers can only access their own accounts");
+                throw new AccessDeniedException("error.auth.access_denied.customer_only_accounts");
             }
         }
     }
@@ -268,8 +268,8 @@ public class AccountServiceImpl implements AccountService {
                 return candidate;
             }
         }
-        throw new AccountException(ErrorCode.INTERNAL_SERVER_ERROR,
-                "Could not generate a unique account number after 5 attempts");
+        throw AccountException.withMessageCode(
+                ErrorCode.INTERNAL_SERVER_ERROR, "error.account.number_generation_failed");
     }
 
     /**

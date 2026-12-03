@@ -73,8 +73,10 @@ public class Payment extends BaseAuditEntity {
      */
     public void markCompleted(UUID transactionId) {
         if (this.status != PaymentStatus.PENDING) {
-            throw new PaymentException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Only PENDING payments can be completed; current status: " + this.status);
+            throw PaymentException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD,
+                    "error.payment.status.only_pending_complete",
+                    this.status);
         }
         this.transactionId = transactionId;
         this.status = PaymentStatus.COMPLETED;
@@ -92,8 +94,10 @@ public class Payment extends BaseAuditEntity {
      */
     public void markRefunded() {
         if (this.status != PaymentStatus.COMPLETED) {
-            throw new PaymentException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Only COMPLETED payments can be refunded; current status: " + this.status);
+            throw PaymentException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD,
+                    "error.payment.status.only_completed_refund",
+                    this.status);
         }
         this.status = PaymentStatus.REFUNDED;
     }

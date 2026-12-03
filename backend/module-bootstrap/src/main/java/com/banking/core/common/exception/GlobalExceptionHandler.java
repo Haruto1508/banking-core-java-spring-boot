@@ -36,10 +36,10 @@ public class GlobalExceptionHandler {
         log.warn("Business domain exception [{}]: {}", ex.getErrorCode().getCode(), ex.getMessage());
 
         Locale locale = LocaleContextHolder.getLocale();
-        String messageKey = ex.getErrorCode().getMessageKey();
+        String messageKey = ex.getResolvedMessageKey();
         String localizedMessage;
         try {
-            localizedMessage = messageSource.getMessage(messageKey, null, ex.getMessage(), locale);
+            localizedMessage = messageSource.getMessage(messageKey, ex.getMessageArgs(), ex.getMessage(), locale);
         } catch (NoSuchMessageException e) {
             localizedMessage = ex.getMessage();
         }
@@ -88,7 +88,9 @@ public class GlobalExceptionHandler {
         log.warn("Access denied on path {}: {}", request.getRequestURI(), ex.getMessage());
 
         Locale locale = LocaleContextHolder.getLocale();
-        String messageKey = ErrorCode.ACCESS_DENIED.getMessageKey();
+        String messageKey = (ex.getMessage() != null && ex.getMessage().startsWith("error."))
+                ? ex.getMessage()
+                : ErrorCode.ACCESS_DENIED.getMessageKey();
         String localizedMessage;
         try {
             localizedMessage = messageSource.getMessage(messageKey, null, ErrorCode.ACCESS_DENIED.getDefaultMessage(), locale);

@@ -60,8 +60,8 @@ public class AccountApiImpl implements AccountApi {
     @Transactional
     public void debitAccount(UUID accountId, BigDecimal amount, String currency) {
         Account account = accountRepository.findByIdWithPessimisticLock(accountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found for debit: " + accountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.debit", accountId));
 
         validateCurrencyMatch(account, currency);
         account.debit(amount);
@@ -79,8 +79,8 @@ public class AccountApiImpl implements AccountApi {
     @Transactional
     public void creditAccount(UUID accountId, BigDecimal amount, String currency) {
         Account account = accountRepository.findByIdWithPessimisticLock(accountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found for credit: " + accountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.credit", accountId));
 
         validateCurrencyMatch(account, currency);
         account.credit(amount);
@@ -99,13 +99,13 @@ public class AccountApiImpl implements AccountApi {
         UUID secondId = accountIdA.compareTo(accountIdB) <= 0 ? accountIdB : accountIdA;
 
         accountRepository.findByIdWithPessimisticLock(firstId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found: " + firstId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_id", firstId));
 
         if (!firstId.equals(secondId)) {
             accountRepository.findByIdWithPessimisticLock(secondId)
-                    .orElseThrow(() -> new ResourceNotFoundException(
-                            ErrorCode.ACCOUNT_NOT_FOUND, "Account not found: " + secondId));
+                    .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                            ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_id", secondId));
         }
     }
 
@@ -122,9 +122,11 @@ public class AccountApiImpl implements AccountApi {
 
     private void validateCurrencyMatch(Account account, String requestedCurrency) {
         if (!account.getCurrency().equalsIgnoreCase(requestedCurrency)) {
-            throw new AccountException(ErrorCode.CURRENCY_MISMATCH,
-                    "Account currency " + account.getCurrency() +
-                    " does not match requested currency " + requestedCurrency);
+            throw AccountException.withMessageCode(
+                    ErrorCode.CURRENCY_MISMATCH,
+                    "error.account.currency_mismatch",
+                    account.getCurrency(),
+                    requestedCurrency);
         }
     }
 

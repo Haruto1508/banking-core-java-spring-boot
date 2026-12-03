@@ -102,8 +102,10 @@ public class Transaction extends BaseAuditEntity {
             throw new TransactionException(ErrorCode.TRANSACTION_ALREADY_REVERSED);
         }
         if (this.status != TransactionStatus.SUCCESS) {
-            throw new TransactionException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Only SUCCESS transactions can be reversed; current status: " + this.status);
+            throw TransactionException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD,
+                    "error.transaction.reverse.only_success",
+                    this.status);
         }
         this.status = TransactionStatus.REVERSED;
     }

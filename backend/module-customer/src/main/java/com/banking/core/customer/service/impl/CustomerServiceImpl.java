@@ -52,7 +52,8 @@ public class CustomerServiceImpl implements CustomerService {
     public CustomerResponse createCustomer(CreateCustomerRequest request, UUID requesterUserId, Role requesterRole) {
         String normalizedIdentity = request.identityNumber().trim();
         if (customerRepository.existsByIdentityNumber(normalizedIdentity)) {
-            throw new CustomerException(ErrorCode.CUSTOMER_ALREADY_EXISTS, "Identity number is already registered");
+            throw CustomerException.withMessageCode(
+                    ErrorCode.CUSTOMER_ALREADY_EXISTS, "error.customer.identity_already_exists");
         }
 
         UUID targetUserId = resolveTargetUserId(request.userId(), requesterUserId, requesterRole);
@@ -96,9 +97,9 @@ public class CustomerServiceImpl implements CustomerService {
     @Transactional(readOnly = true)
     public CustomerResponse getMyCustomerProfile(UUID requesterUserId) {
         Customer linkedCustomer = customerRepository.findByUserId(requesterUserId)
-                .orElseThrow(() -> new ResourceNotFoundException(
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
                         ErrorCode.CUSTOMER_NOT_FOUND,
-                        "No customer profile is linked to the current user"
+                        "error.customer.no_profile_linked"
                 ));
         return mapToCustomerResponse(linkedCustomer);
     }
@@ -161,7 +162,8 @@ public class CustomerServiceImpl implements CustomerService {
             return requesterUserId;
         }
         if (requestedUserId != null && !authApi.existsById(requestedUserId)) {
-            throw new ResourceNotFoundException(ErrorCode.USER_NOT_FOUND, "Linked user account does not exist");
+            throw ResourceNotFoundException.withMessageCode(
+                    ErrorCode.USER_NOT_FOUND, "error.customer.linked_user_not_found");
         }
         return requestedUserId;
     }
@@ -169,15 +171,15 @@ public class CustomerServiceImpl implements CustomerService {
     private void verifyOwnershipIfCustomerRole(Customer customer, UUID requesterUserId, Role requesterRole) {
         if (requesterRole == Role.CUSTOMER) {
             if (customer.getUserId() == null || !customer.getUserId().equals(requesterUserId)) {
-                throw new AccessDeniedException("Customers can only access or modify their own profile");
+                throw new AccessDeniedException("error.auth.access_denied.customer_only_profile");
             }
         }
     }
 
     private Customer findCustomerEntityOrThrow(UUID customerId) {
         return customerRepository.findById(customerId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.CUSTOMER_NOT_FOUND, "Customer not found with id: " + customerId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.CUSTOMER_NOT_FOUND, "error.customer.not_found.by_id", customerId));
     }
 
     private String generateUniqueCustomerNumber() {

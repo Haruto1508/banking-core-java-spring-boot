@@ -26,4 +26,16 @@ public class CustomerException extends BankingException {
     public CustomerException(ErrorCode errorCode, String customMessage) {
         super(errorCode, customMessage);
     }
+
+    private CustomerException(ErrorCode errorCode, String messageKey, Object[] messageArgs) {
+        super(errorCode, messageKey, messageArgs);
+    }
+
+    /**
+     * Creates a CustomerException backed by a parameterized i18n message code.
+     */
+    public static CustomerException withMessageCode(
+            ErrorCode errorCode, String messageKey, Object... args) {
+        return new CustomerException(errorCode, messageKey, args);
+    }
 }

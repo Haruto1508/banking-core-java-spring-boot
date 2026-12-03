@@ -137,14 +137,17 @@ public class LedgerServiceImpl implements LedgerApi {
     @Transactional
     public void recordReversalJournal(UUID originalJournalId, UUID reversalTransactionId) {
         LedgerJournal originalJournal = journalRepository.findById(originalJournalId)
-                .orElseThrow(() -> new ResourceNotFoundException(
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
                         ErrorCode.RESOURCE_NOT_FOUND,
-                        "Original ledger journal not found: " + originalJournalId));
+                        "error.ledger.original_journal_not_found",
+                        originalJournalId));
 
         List<LedgerEntry> originalEntries = entryRepository.findByJournalId(originalJournalId);
         if (originalEntries.isEmpty()) {
-            throw new LedgerException(ErrorCode.LEDGER_UNBALANCED,
-                    "Original journal has no entries: " + originalJournalId);
+            throw LedgerException.withMessageCode(
+                    ErrorCode.LEDGER_UNBALANCED,
+                    "error.ledger.original_journal_empty",
+                    originalJournalId);
         }
 
         String description = "REVERSAL of journal " + originalJournalId + " (" + originalJournal.getDescription() + ")";
@@ -179,9 +182,10 @@ public class LedgerServiceImpl implements LedgerApi {
                 .stream()
                 .filter(j -> j.getOriginalJournalId() == null)
                 .findFirst()
-                .orElseThrow(() -> new ResourceNotFoundException(
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
                         ErrorCode.RESOURCE_NOT_FOUND,
-                        "Original ledger journal not found for transaction: " + originalTransactionId));
+                        "error.ledger.journal_for_txn_not_found",
+                        originalTransactionId));
         recordReversalJournal(originalJournal.getId(), reversalTransactionId);
     }
 
@@ -255,9 +259,12 @@ public class LedgerServiceImpl implements LedgerApi {
         }
 
         if (totalDebits.compareTo(totalCredits) != 0) {
-            throw new LedgerException(ErrorCode.LEDGER_UNBALANCED,
-                    String.format("Journal %s is unbalanced: DEBIT=%s, CREDIT=%s",
-                            journalId, totalDebits, totalCredits));
+            throw LedgerException.withMessageCode(
+                    ErrorCode.LEDGER_UNBALANCED,
+                    "error.ledger.unbalanced.detail",
+                    journalId,
+                    totalDebits,
+                    totalCredits);
         }
 
         entryRepository.saveAll(entries);

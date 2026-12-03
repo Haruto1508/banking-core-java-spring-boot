@@ -87,8 +87,8 @@ public class IdempotencyService {
             idempotencyRepository.saveAndFlush(newRecord);
         } catch (DataIntegrityViolationException ex) {
             // Another concurrent thread inserted the same key milliseconds earlier
-            throw new TransactionException(ErrorCode.IDEMPOTENCY_CONFLICT,
-                    "Concurrent request with the same Idempotency-Key is already in progress");
+            throw TransactionException.withMessageCode(
+                    ErrorCode.IDEMPOTENCY_CONFLICT, "error.transaction.idempotency_conflict");
         }
 
         return Optional.empty();
@@ -161,8 +161,8 @@ public class IdempotencyService {
             byte[] hashBytes = digest.digest(json.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(hashBytes);
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
-            throw new TransactionException(ErrorCode.INTERNAL_SERVER_ERROR,
-                    "Failed to compute payload hash for idempotency check");
+            throw TransactionException.withMessageCode(
+                    ErrorCode.INTERNAL_SERVER_ERROR, "error.transaction.idempotency.hash_failed");
         }
     }
 
@@ -170,8 +170,8 @@ public class IdempotencyService {
         try {
             return objectMapper.writeValueAsString(response);
         } catch (JsonProcessingException e) {
-            throw new TransactionException(ErrorCode.INTERNAL_SERVER_ERROR,
-                    "Failed to serialize idempotent response");
+            throw TransactionException.withMessageCode(
+                    ErrorCode.INTERNAL_SERVER_ERROR, "error.transaction.idempotency.serialize_failed");
         }
     }
 
@@ -179,8 +179,8 @@ public class IdempotencyService {
         try {
             return objectMapper.readValue(json, TransactionResponse.class);
         } catch (JsonProcessingException e) {
-            throw new TransactionException(ErrorCode.INTERNAL_SERVER_ERROR,
-                    "Failed to deserialize cached idempotent response");
+            throw TransactionException.withMessageCode(
+                    ErrorCode.INTERNAL_SERVER_ERROR, "error.transaction.idempotency.deserialize_failed");
         }
     }
 }

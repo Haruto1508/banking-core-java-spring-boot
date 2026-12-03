@@ -74,14 +74,16 @@ public class PaymentServiceImpl implements PaymentService {
         }
 
         if (request.sourceAccountId().equals(request.merchantAccountId())) {
-            throw new PaymentException(ErrorCode.SAME_ACCOUNT_TRANSFER,
-                    "Source account and merchant account must be different");
+            throw PaymentException.withMessageCode(
+                    ErrorCode.SAME_ACCOUNT_TRANSFER, "error.payment.same_account");
         }
 
         // Verify ownership if caller has CUSTOMER role
         AccountSummaryDto sourceAccount = accountApi.findAccountById(request.sourceAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Source account not found: " + request.sourceAccountId()));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND,
+                        "error.transaction.source_not_found",
+                        request.sourceAccountId()));
 
         if (requesterRole == Role.CUSTOMER) {
             verifyAccountOwnershipForCustomer(sourceAccount, requesterUserId);
@@ -139,12 +141,12 @@ public class PaymentServiceImpl implements PaymentService {
     @Transactional
     public PaymentResponse refundPayment(UUID paymentId, RefundPaymentRequest request, UUID staffUserId) {
         Payment payment = paymentRepository.findById(paymentId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.RESOURCE_NOT_FOUND, "Payment not found: " + paymentId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.RESOURCE_NOT_FOUND, "error.payment.not_found.by_id", paymentId));
 
         if (payment.getStatus() != PaymentStatus.COMPLETED || payment.getTransactionId() == null) {
-            throw new PaymentException(ErrorCode.INVALID_REQUEST_PAYLOAD,
-                    "Only COMPLETED payments with a valid transaction can be refunded");
+            throw PaymentException.withMessageCode(
+                    ErrorCode.INVALID_REQUEST_PAYLOAD, "error.payment.refund.invalid_status");
         }
 
         // Reverse the underlying financial transaction
@@ -170,12 +172,15 @@ public class PaymentServiceImpl implements PaymentService {
     @Transactional(readOnly = true)
     public PaymentResponse getPaymentById(UUID paymentId, UUID requesterUserId, Role requesterRole) {
         Payment payment = paymentRepository.findById(paymentId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.RESOURCE_NOT_FOUND, "Payment not found: " + paymentId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.RESOURCE_NOT_FOUND, "error.payment.not_found.by_id", paymentId));
 
         if (requesterRole == Role.CUSTOMER) {
             AccountSummaryDto sourceAccount = accountApi.findAccountById(payment.getSourceAccountId())
-                    .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.ACCOUNT_NOT_FOUND, "Source account not found"));
+                    .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                            ErrorCode.ACCOUNT_NOT_FOUND,
+                            "error.transaction.source_not_found",
+                            payment.getSourceAccountId()));
             verifyAccountOwnershipForCustomer(sourceAccount, requesterUserId);
         }
 
@@ -195,8 +200,8 @@ public class PaymentServiceImpl implements PaymentService {
             Role requesterRole) {
 
         AccountSummaryDto sourceAccount = accountApi.findAccountById(sourceAccountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found: " + sourceAccountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_id", sourceAccountId));
 
         if (requesterRole == Role.CUSTOMER) {
             verifyAccountOwnershipForCustomer(sourceAccount, requesterUserId);
@@ -215,9 +220,9 @@ public class PaymentServiceImpl implements PaymentService {
 
     private void verifyAccountOwnershipForCustomer(AccountSummaryDto account, UUID requesterUserId) {
         CustomerSummaryDto ownCustomer = customerApi.findCustomerByUserId(requesterUserId)
-                .orElseThrow(() -> new AccessDeniedException("No customer profile linked to current user"));
+                .orElseThrow(() -> new AccessDeniedException("error.auth.access_denied.no_customer_profile"));
         if (!ownCustomer.id().equals(account.customerId())) {
-            throw new AccessDeniedException("Customers can only operate on their own payments/accounts");
+            throw new AccessDeniedException("error.auth.access_denied.customer_only_payments");
         }
     }
 

@@ -41,8 +41,8 @@ public class TransactionQueryServiceImpl implements TransactionQueryService {
     @Transactional(readOnly = true)
     public TransactionResponse getTransactionById(UUID transactionId, UUID requesterUserId, Role requesterRole) {
         Transaction transaction = transactionRepository.findById(transactionId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.RESOURCE_NOT_FOUND, "Transaction not found: " + transactionId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.RESOURCE_NOT_FOUND, "error.transaction.not_found.by_id", transactionId));
 
         if (requesterRole == Role.CUSTOMER) {
             verifyTransactionAccessForCustomer(transaction, requesterUserId);
@@ -65,8 +65,8 @@ public class TransactionQueryServiceImpl implements TransactionQueryService {
             Role requesterRole) {
 
         AccountSummaryDto account = accountApi.findAccountById(accountId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        ErrorCode.ACCOUNT_NOT_FOUND, "Account not found: " + accountId));
+                .orElseThrow(() -> ResourceNotFoundException.withMessageCode(
+                        ErrorCode.ACCOUNT_NOT_FOUND, "error.account.not_found.by_id", accountId));
 
         if (requesterRole == Role.CUSTOMER) {
             verifyAccountOwnershipForCustomer(account, requesterUserId);
@@ -81,15 +81,15 @@ public class TransactionQueryServiceImpl implements TransactionQueryService {
 
     private void verifyAccountOwnershipForCustomer(AccountSummaryDto account, UUID requesterUserId) {
         CustomerSummaryDto ownCustomer = customerApi.findCustomerByUserId(requesterUserId)
-                .orElseThrow(() -> new AccessDeniedException("No customer profile linked to current user"));
+                .orElseThrow(() -> new AccessDeniedException("error.auth.access_denied.no_customer_profile"));
         if (!ownCustomer.id().equals(account.customerId())) {
-            throw new AccessDeniedException("Customers can only operate on their own accounts");
+            throw new AccessDeniedException("error.auth.access_denied.customer_only_accounts");
         }
     }
 
     private void verifyTransactionAccessForCustomer(Transaction transaction, UUID requesterUserId) {
         CustomerSummaryDto ownCustomer = customerApi.findCustomerByUserId(requesterUserId)
-                .orElseThrow(() -> new AccessDeniedException("No customer profile linked to current user"));
+                .orElseThrow(() -> new AccessDeniedException("error.auth.access_denied.no_customer_profile"));
 
         boolean ownsSource = transaction.getSourceAccountId() != null &&
                 accountApi.findAccountById(transaction.getSourceAccountId())
@@ -102,7 +102,7 @@ public class TransactionQueryServiceImpl implements TransactionQueryService {
                         .orElse(false);
 
         if (!ownsSource && !ownsTarget) {
-            throw new AccessDeniedException("Customers can only view their own transactions");
+            throw new AccessDeniedException("error.auth.access_denied.customer_only_transactions");
         }
     }
 }

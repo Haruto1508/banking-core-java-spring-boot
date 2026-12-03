@@ -70,7 +70,8 @@ public class Customer extends BaseAuditEntity {
      */
     public void updateContactInfo(String updatedFullName, String updatedPhoneNumber, String updatedEmail) {
         if (this.status == CustomerStatus.CLOSED) {
-            throw new CustomerException(ErrorCode.CUSTOMER_INVALID_STATUS, "Cannot update a closed customer profile");
+            throw CustomerException.withMessageCode(
+                    ErrorCode.CUSTOMER_INVALID_STATUS, "error.customer.cannot_update_closed");
         }
         this.fullName = updatedFullName;
         this.phoneNumber = updatedPhoneNumber;
@@ -85,7 +86,8 @@ public class Customer extends BaseAuditEntity {
      */
     public void changeStatus(CustomerStatus targetStatus) {
         if (this.status == CustomerStatus.CLOSED && targetStatus != CustomerStatus.CLOSED) {
-            throw new CustomerException(ErrorCode.CUSTOMER_INVALID_STATUS, "Closed customer profile cannot be reopened");
+            throw CustomerException.withMessageCode(
+                    ErrorCode.CUSTOMER_INVALID_STATUS, "error.customer.cannot_reopen_closed");
         }
         this.status = targetStatus;
     }

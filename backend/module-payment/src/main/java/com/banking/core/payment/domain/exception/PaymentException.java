@@ -13,6 +13,18 @@ public class PaymentException extends BankingException {
     }
 
     public PaymentException(ErrorCode errorCode) {
-        super(errorCode, errorCode.getDefaultMessage());
+        super(errorCode);
+    }
+
+    private PaymentException(ErrorCode errorCode, String messageKey, Object[] messageArgs) {
+        super(errorCode, messageKey, messageArgs);
+    }
+
+    /**
+     * Creates a PaymentException backed by a parameterized i18n message code.
+     */
+    public static PaymentException withMessageCode(
+            ErrorCode errorCode, String messageKey, Object... args) {
+        return new PaymentException(errorCode, messageKey, args);
     }
 }
