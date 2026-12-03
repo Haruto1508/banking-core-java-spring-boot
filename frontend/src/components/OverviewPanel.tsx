@@ -24,6 +24,10 @@ export interface ExecutionResult {
   headers: Record<string, string>;
   data: unknown;
   executedAt: string;
+  failedStepNumber?: number;
+  failedStepTitle?: string;
+  failedNodeId?: NodeId;
+  errorMessage?: string;
 }
 
 interface OverviewPanelProps {

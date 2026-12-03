@@ -98,7 +98,7 @@ export interface BackendModuleGroup {
   options: BackendFlowOption[];
 }
 
-export const BACKEND_MODULES: BackendModuleGroup[] = [
+const RAW_BACKEND_MODULES: BackendModuleGroup[] = [
   {
     id: 'architecture',
     title: '1. Kiến trúc & Gateway',
@@ -3625,3 +3625,330 @@ export const BACKEND_MODULES: BackendModuleGroup[] = [
     ],
   },
 ];
+
+function normalizeForwardSteps(flow: BackendFlowOption): FlowStep[] {
+  const rawOutbound = flow.steps.filter((s) => s.edgeKind !== 'response');
+  const ctrlShort = flow.nodeMeta.controllerFile.replace('.java', '');
+  const svcShort = flow.nodeMeta.serviceFile.replace('.java', '');
+  const repoShort = flow.nodeMeta.repositoryFile.replace('.java', '');
+  const dbTables = flow.nodeMeta.dbTables.slice(0, 2).join(', ');
+  const isHealthPing = flow.id === 'gateway-health' || flow.id === 'health-check';
+
+  const result: FlowStep[] = [];
+  const pushStep = (step: Omit<FlowStep, 'stepNumber'>) => {
+    result.push({ ...step, stepNumber: result.length + 1 });
+  };
+
+  for (const s of rawOutbound) {
+    // Expand Redis sub-step so packet goes Security -> Redis -> Security cleanly
+    if (s.nodeId === 'security' && s.edgeKind === 'async' && flow.nodeMeta.usesRedis) {
+      pushStep(s);
+      pushStep({
+        title: 'Redis phản hồi Quota / Rate-Limit OK',
+        nodeId: 'redis',
+        edgeKind: 'async',
+        filePath: 'infrastructure/redis:6379',
+        methodSignature: flow.nodeMeta.redisDetail || 'REDIS INCR / GET OK',
+        description: 'Redis xác nhận còn hạn mức Token Bucket và không vượt ngưỡng Rate-Limit.',
+        sqlOrOperation: s.sqlOrOperation,
+        durationMs: 2,
+      });
+      pushStep({
+        title: '← Redis trả Quota OK về Security Filter',
+        nodeId: 'security',
+        edgeKind: 'response',
+        filePath: s.filePath,
+        methodSignature: 'RateLimit Check Passed',
+        description: 'Security Filter nhận kết quả cho phép từ Redis và tiếp tục chuỗi Filter.',
+        durationMs: 1,
+      });
+      continue;
+    }
+
+    // Defer Kafka async publish until Service finishes DB transaction unless flow is notif-me Consumer
+    if (s.nodeId === 'kafka' && flow.id !== 'notif-me') {
+      continue;
+    }
+
+    pushStep(s);
+  }
+
+  if (flow.id === 'gateway-health') {
+    if (!result.some((s) => s.nodeId === 'gateway')) {
+      pushStep({
+        title: 'Edge Gateway WebFlux xử lý /gateway/health',
+        nodeId: 'gateway',
+        edgeKind: 'internal',
+        filePath: 'gateway/.../GatewayHealthController.java',
+        methodSignature: 'health() -> Mono<Map>',
+        description: 'Spring Cloud Gateway (:8081) tạo Reactive Mono UP không cần gọi Core.',
+        durationMs: 3,
+      });
+    }
+    return result;
+  }
+
+  // Fill any skipped forward hops so Playback strictly tracks connected nodes without skipping layers
+  const hasNode = (id: NodeId) => result.some((s) => s.nodeId === id);
+
+  if (!hasNode('frontend')) {
+    result.unshift({
+      stepNumber: 1,
+      title: `Frontend gửi ${flow.method} ${flow.endpointTemplate}`,
+      nodeId: 'frontend',
+      edgeKind: 'http',
+      filePath: 'frontend/src/api/client.ts',
+      methodSignature: `apiClient.${flow.method.toLowerCase()}("${flow.endpointTemplate}")`,
+      description: 'Frontend gửi request HTTP kèm JWT & Correlation-Id tới Gateway (:8081).',
+      durationMs: 3,
+    });
+  }
+
+  const insertAfterNode = (targetId: NodeId, newStep: Omit<FlowStep, 'stepNumber'>) => {
+    const idx = result.findIndex((s) => s.nodeId === targetId);
+    const full = { ...newStep, stepNumber: 0 };
+    if (idx >= 0) result.splice(idx + 1, 0, full);
+    else result.push(full);
+  };
+
+  if (!hasNode('gateway')) {
+    insertAfterNode('frontend', {
+      title: 'API Gateway (:8081) định tuyến Request',
+      nodeId: 'gateway',
+      edgeKind: 'internal',
+      filePath: 'gateway/.../CorrelationIdFilter.java',
+      methodSignature: 'GlobalFilter.filter() -> forward :8080',
+      description: 'Gateway gắn X-Correlation-Id và chuyển tiếp request xuống Core Backend.',
+      durationMs: 4,
+    });
+  }
+
+  if (!hasNode('security')) {
+    insertAfterNode('gateway', {
+      title: `Security Filter kiểm tra ${flow.requiredRole}`,
+      nodeId: 'security',
+      edgeKind: 'internal',
+      filePath: 'backend/module-auth/.../JwtAuthenticationFilter.java',
+      methodSignature: `authorize(${flow.requiredRole})`,
+      description: 'Xác thực JWT Access Token, nạp SecurityContext & kiểm tra quyền RBAC.',
+      durationMs: 4,
+    });
+  }
+
+  if (!hasNode('controller')) {
+    insertAfterNode('security', {
+      title: `${ctrlShort} tiếp nhận Request DTO`,
+      nodeId: 'controller',
+      edgeKind: 'internal',
+      filePath: `Controller: ${flow.nodeMeta.controllerFile}`,
+      methodSignature: flow.nodeMeta.controllerDetail,
+      description: 'Spring MVC bind RequestBody/QueryParams, validate @Valid và gọi Service.',
+      durationMs: 3,
+    });
+  }
+
+  if (!isHealthPing) {
+    if (!hasNode('service')) {
+      insertAfterNode('controller', {
+        title: `${svcShort} xử lý nghiệp vụ`,
+        nodeId: 'service',
+        edgeKind: 'internal',
+        filePath: `Service: ${flow.nodeMeta.serviceFile}`,
+        methodSignature: flow.nodeMeta.serviceDetail,
+        description: 'Thực thi business rules, transaction boundary và chuẩn bị dữ liệu.',
+        durationMs: 5,
+      });
+    }
+
+    if (flow.nodeMeta.intermoduleFile && !hasNode('intermodule')) {
+      insertAfterNode('service', {
+        title: `Gọi Cross-Module: ${flow.nodeMeta.intermoduleFile}`,
+        nodeId: 'intermodule',
+        edgeKind: 'internal',
+        filePath: flow.nodeMeta.intermoduleFile,
+        methodSignature: flow.nodeMeta.intermoduleDetail || 'Cross-Module Internal API',
+        description: 'Module nội bộ trao đổi dữ liệu qua Public Api Interface trong monolith.',
+        durationMs: 5,
+      });
+    }
+
+    if (!hasNode('repository')) {
+      insertAfterNode(flow.nodeMeta.intermoduleFile ? 'intermodule' : 'service', {
+        title: `${repoShort} truy xuất Database`,
+        nodeId: 'repository',
+        edgeKind: 'sql',
+        filePath: `Repository: ${flow.nodeMeta.repositoryFile}`,
+        methodSignature: flow.nodeMeta.repositoryDetail,
+        description: 'Spring Data JPA chuyển lời gọi thành truy vấn SQL tới PostgreSQL.',
+        durationMs: 5,
+      });
+    }
+
+    if (!hasNode('postgres')) {
+      insertAfterNode('repository', {
+        title: `PostgreSQL (:5433) thực thi SQL trên [${dbTables}]`,
+        nodeId: 'postgres',
+        edgeKind: 'sql',
+        filePath: `PostgreSQL tables: ${flow.nodeMeta.dbTables.join(', ')}`,
+        methodSignature: flow.method === 'GET' ? 'SELECT / Index Scan' : 'INSERT / UPDATE + COMMIT',
+        description: 'Database thực thi câu lệnh SQL, kiểm tra constraint và lưu/đọc bản ghi.',
+        durationMs: 7,
+      });
+    }
+  }
+
+  return result;
+}
+
+function enrichFlowWithBidirectionalSteps(flow: BackendFlowOption): BackendFlowOption {
+  const finalRawRes = flow.steps.find((s) => s.edgeKind === 'response');
+  const forwardSteps = normalizeForwardSteps(flow);
+  const ctrlShort = flow.nodeMeta.controllerFile.replace('.java', '');
+  const svcShort = flow.nodeMeta.serviceFile.replace('.java', '');
+  const repoShort = flow.nodeMeta.repositoryFile.replace('.java', '');
+  const isDbWrite = flow.method !== 'GET';
+  const kafkaRawStep = flow.steps.find((s) => s.nodeId === 'kafka');
+
+  const returnSteps: Omit<FlowStep, 'stepNumber'>[] = [];
+
+  if (flow.id === 'gateway-health') {
+    returnSteps.push({
+      title: '← Gateway (:8081) trả 200 Mono UP về Frontend',
+      nodeId: 'frontend',
+      edgeKind: 'response',
+      filePath: finalRawRes?.filePath || 'gateway/.../GatewayHealthController.java',
+      methodSignature: finalRawRes?.methodSignature || 'Mono.just(ResponseEntity.ok(...))',
+      description: finalRawRes?.description || 'Trả JSON 200 UP trực tiếp từ Gateway về trình duyệt.',
+      durationMs: finalRawRes?.durationMs || 2,
+    });
+  } else if (flow.id === 'health-check') {
+    returnSteps.push(
+      {
+        title: `← ${ctrlShort} trả Status UP qua Security Filter`,
+        nodeId: 'security',
+        edgeKind: 'response',
+        filePath: 'backend/module-auth/.../SecurityConfig.java',
+        methodSignature: 'FilterChain doFilter() response pass-through',
+        description: 'ResponseEntity 200 UP đi ngược qua Security Filter Chain.',
+        durationMs: 2,
+      },
+      {
+        title: '← Core (:8080) trả HTTP 200 về API Gateway (:8081)',
+        nodeId: 'gateway',
+        edgeKind: 'response',
+        filePath: 'gateway/.../CorrelationIdFilter.java',
+        methodSignature: 'Add X-Correlation-Id & Proxy Response',
+        description: 'API Gateway nhận phản hồi từ Core và gắn header trace.',
+        durationMs: 2,
+      },
+      {
+        title: '← Gateway trả JSON 200 OK về Frontend Client',
+        nodeId: 'frontend',
+        edgeKind: 'response',
+        filePath: finalRawRes?.filePath || `backend/module-bootstrap/.../${ctrlShort}.java`,
+        methodSignature: finalRawRes?.methodSignature || 'ResponseEntity<ApiResponse>(200)',
+        description: finalRawRes?.description || 'Client nhận HTTP 200 OK health status.',
+        durationMs: finalRawRes?.durationMs || 3,
+      }
+    );
+  } else {
+    returnSteps.push({
+      title: `← PostgreSQL trả ${isDbWrite ? 'TX Committed' : 'ResultSet'} về ${repoShort}`,
+      nodeId: 'repository',
+      edgeKind: 'response',
+      filePath: `Repository: ${flow.nodeMeta.repositoryFile}`,
+      methodSignature: isDbWrite ? 'JDBC Commit ACK → Entity' : 'ResultSet → JPA Entity',
+      description: 'Hibernate ánh xạ dòng dữ liệu trả về từ PostgreSQL thành Java Entity.',
+      durationMs: 3,
+    });
+
+    if (flow.nodeMeta.intermoduleFile) {
+      returnSteps.push({
+        title: `← ${repoShort} trả Entity về ${flow.nodeMeta.intermoduleFile}`,
+        nodeId: 'intermodule',
+        edgeKind: 'response',
+        filePath: flow.nodeMeta.intermoduleFile,
+        methodSignature: 'Return Entity / Lock State',
+        description: 'Repository trả dữ liệu đã xác nhận cho module nội bộ.',
+        durationMs: 2,
+      });
+    }
+
+    returnSteps.push({
+      title: `← Trả ${flow.nodeMeta.intermoduleFile ? 'Module API Result' : 'Entity'} về ${svcShort}`,
+      nodeId: 'service',
+      edgeKind: 'response',
+      filePath: `Service: ${flow.nodeMeta.serviceFile}`,
+      methodSignature: `${svcShort} mapToResponseDto()`,
+      description: 'Service tổng hợp kết quả nghiệp vụ và chuyển sang Response DTO.',
+      durationMs: 3,
+    });
+
+    if (flow.nodeMeta.usesKafka && flow.id !== 'notif-me') {
+      returnSteps.push({
+        title: kafkaRawStep?.title || `Service phát sự kiện Async tới Kafka (:9092)`,
+        nodeId: 'kafka',
+        edgeKind: 'async',
+        filePath: kafkaRawStep?.filePath || 'KafkaProducer / ApplicationEventPublisher',
+        methodSignature: kafkaRawStep?.methodSignature || flow.nodeMeta.kafkaDetail || 'KafkaTemplate.send()',
+        description: kafkaRawStep?.description || 'Phát event bất đồng bộ ra Kafka topic sau khi DB commit thành công.',
+        sqlOrOperation: kafkaRawStep?.sqlOrOperation,
+        durationMs: kafkaRawStep?.durationMs || 3,
+      });
+    }
+
+    returnSteps.push(
+      {
+        title: `← ${svcShort} trả Service DTO về ${ctrlShort}`,
+        nodeId: 'controller',
+        edgeKind: 'response',
+        filePath: `Controller: ${flow.nodeMeta.controllerFile}`,
+        methodSignature: `ResponseEntity.status(${flow.simulatedResponse.status}).body(ApiResponse)`,
+        description: 'Controller đóng gói kết quả từ Service thành chuẩn JSON ApiResponse.',
+        durationMs: 2,
+      },
+      {
+        title: `← ${ctrlShort} đẩy Response qua Security & CORS Filter`,
+        nodeId: 'security',
+        edgeKind: 'response',
+        filePath: 'backend/module-auth/.../SecurityConfig.java',
+        methodSignature: 'SecurityContextHolder.clearContext() + Headers',
+        description: 'Response đi qua chuỗi Filter bảo mật và dọn SecurityContext trước khi rời Core (:8080).',
+        durationMs: 2,
+      },
+      {
+        title: `← Core (:8080) trả HTTP ${flow.simulatedResponse.status} về API Gateway (:8081)`,
+        nodeId: 'gateway',
+        edgeKind: 'response',
+        filePath: 'gateway/.../CorrelationIdFilter.java',
+        methodSignature: `Proxy Response HTTP ${flow.simulatedResponse.status} + X-Correlation-Id`,
+        description: 'Spring Cloud Gateway ghi nhận latency và trả response về cho Client.',
+        durationMs: 2,
+      },
+      {
+        title: `← Gateway (:8081) trả ${flow.simulatedResponse.status} JSON về Frontend`,
+        nodeId: 'frontend',
+        edgeKind: 'response',
+        filePath: finalRawRes?.filePath || 'frontend/src/api/client.ts',
+        methodSignature: finalRawRes?.methodSignature || `HTTP ${flow.simulatedResponse.status} ApiResponse`,
+        description: finalRawRes?.description || `Frontend nhận dữ liệu phản hồi HTTP ${flow.simulatedResponse.status} thành công.`,
+        durationMs: finalRawRes?.durationMs || 2,
+      }
+    );
+  }
+
+  const combined: FlowStep[] = [...forwardSteps, ...returnSteps].map((s, idx) => ({
+    ...s,
+    stepNumber: idx + 1,
+  }));
+
+  return {
+    ...flow,
+    steps: combined,
+  };
+}
+
+export const BACKEND_MODULES: BackendModuleGroup[] = RAW_BACKEND_MODULES.map((group) => ({
+  ...group,
+  options: group.options.map(enrichFlowWithBidirectionalSteps),
+}));

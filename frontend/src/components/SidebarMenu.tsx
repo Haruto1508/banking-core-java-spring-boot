@@ -5,11 +5,15 @@ import {
   ChevronRight,
   CreditCard,
   FileCheck2,
+  Globe,
   Layers,
+  Lock,
   PanelLeftClose,
   Server,
   ShieldCheck,
+  User,
   UserCheck,
+  UserCog,
   Users,
   Wallet,
   X,
@@ -41,6 +45,41 @@ interface SidebarMenuProps {
 }
 
 type FilterCategory = 'ALL' | 'CORE' | 'ACCOUNT' | 'TXN_PAY' | 'AUDIT';
+type RoleFilter = 'ALL' | 'USER' | 'STAFF_ADMIN' | 'ADMIN' | 'PUBLIC';
+
+const ROLE_META: Record<
+  BackendFlowOption['requiredRole'],
+  { short: string; filterKey: Exclude<RoleFilter, 'ALL'>; pillClass: string }
+> = {
+  PUBLIC: {
+    short: 'PUBLIC',
+    filterKey: 'PUBLIC',
+    pillClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  AUTHENTICATED: {
+    short: 'USER',
+    filterKey: 'USER',
+    pillClass: 'bg-blue-50 text-blue-700 border-blue-200',
+  },
+  'STAFF / ADMIN': {
+    short: 'STAFF/ADMIN',
+    filterKey: 'STAFF_ADMIN',
+    pillClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  ADMIN: {
+    short: 'ADMIN',
+    filterKey: 'ADMIN',
+    pillClass: 'bg-rose-50 text-rose-700 border-rose-200',
+  },
+};
+
+function matchesCategory(moduleId: string, category: FilterCategory): boolean {
+  if (category === 'CORE') return moduleId === 'architecture' || moduleId === 'auth';
+  if (category === 'ACCOUNT') return moduleId === 'customer' || moduleId === 'account';
+  if (category === 'TXN_PAY') return moduleId === 'transaction' || moduleId === 'payment';
+  if (category === 'AUDIT') return moduleId === 'audit_reconcile';
+  return true;
+}
 
 export const SidebarMenu: React.FC<SidebarMenuProps> = ({
   modules,
@@ -56,6 +95,7 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
   darkMode,
 }) => {
   const [category, setCategory] = useState<FilterCategory>('ALL');
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>('ALL');
   const [expandedFlowId, setExpandedFlowId] = useState<string | null>(selectedFlow.id);
 
   const allFlows = useMemo(() => {
@@ -77,23 +117,33 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
     };
   }, [allFlows]);
 
+  const roleCounts = useMemo(() => {
+    const inCategory = allFlows.filter((f) => matchesCategory(f.moduleId, category));
+    return {
+      ALL: inCategory.length,
+      USER: inCategory.filter((f) => f.requiredRole === 'AUTHENTICATED').length,
+      STAFF_ADMIN: inCategory.filter((f) => f.requiredRole === 'STAFF / ADMIN').length,
+      ADMIN: inCategory.filter((f) => f.requiredRole === 'ADMIN').length,
+      PUBLIC: inCategory.filter((f) => f.requiredRole === 'PUBLIC').length,
+    };
+  }, [allFlows, category]);
+
   const visibleFlows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allFlows.filter((f) => {
-      if (category === 'CORE' && f.moduleId !== 'architecture' && f.moduleId !== 'auth') return false;
-      if (category === 'ACCOUNT' && f.moduleId !== 'customer' && f.moduleId !== 'account') return false;
-      if (category === 'TXN_PAY' && f.moduleId !== 'transaction' && f.moduleId !== 'payment') return false;
-      if (category === 'AUDIT' && f.moduleId !== 'audit_reconcile') return false;
+      if (!matchesCategory(f.moduleId, category)) return false;
+      if (roleFilter !== 'ALL' && ROLE_META[f.requiredRole].filterKey !== roleFilter) return false;
 
       if (!q) return true;
       return (
         f.name.toLowerCase().includes(q) ||
         f.endpointTemplate.toLowerCase().includes(q) ||
+        f.requiredRole.toLowerCase().includes(q) ||
         f.nodeMeta.controllerFile.toLowerCase().includes(q) ||
         f.nodeMeta.serviceFile.toLowerCase().includes(q)
       );
     });
-  }, [allFlows, category, searchQuery]);
+  }, [allFlows, category, roleFilter, searchQuery]);
 
   const renderPanel = () => (
     <div
@@ -172,12 +222,57 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
         })}
       </div>
 
+      {/* Role Filter Bar (ALL | USER | STAFF | ADMIN | PUBLIC) */}
+      <div
+        className={`px-2 py-1.5 border-b flex flex-wrap items-center gap-1 ${
+          darkMode ? 'border-slate-800 bg-slate-900/50' : 'border-slate-200 bg-slate-50/50'
+        }`}
+      >
+        <span className="text-[9px] font-extrabold uppercase tracking-wider text-slate-400 mr-0.5">
+          Role:
+        </span>
+        {(
+          [
+            { id: 'ALL', label: 'Tất cả', count: roleCounts.ALL, activeBg: 'bg-slate-700 text-white', Icon: Users },
+            { id: 'USER', label: 'User', count: roleCounts.USER, activeBg: 'bg-blue-600 text-white', Icon: User },
+            { id: 'STAFF_ADMIN', label: 'Staff', count: roleCounts.STAFF_ADMIN, activeBg: 'bg-amber-600 text-white', Icon: UserCog },
+            { id: 'ADMIN', label: 'Admin', count: roleCounts.ADMIN, activeBg: 'bg-rose-600 text-white', Icon: Lock },
+            { id: 'PUBLIC', label: 'Public', count: roleCounts.PUBLIC, activeBg: 'bg-emerald-600 text-white', Icon: Globe },
+          ] as const
+        ).map((rt) => {
+          const isAct = roleFilter === rt.id;
+          const RoleIcon = rt.Icon;
+          return (
+            <button
+              key={rt.id}
+              type="button"
+              onClick={() => setRoleFilter(rt.id)}
+              className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors ${
+                isAct
+                  ? rt.activeBg
+                  : darkMode
+                  ? 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  : 'bg-white border border-slate-200 text-slate-600 hover:border-blue-300'
+              }`}
+              title={`Lọc các API dành cho ${rt.label}`}
+            >
+              <RoleIcon className="h-2.5 w-2.5 shrink-0" />
+              <span>{rt.label}</span>
+              <span className={`font-mono text-[8.5px] ${isAct ? 'opacity-85' : 'text-slate-400'}`}>
+                {rt.count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Flows Accordion List */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {visibleFlows.map((flow) => {
           const isSelected = flow.id === selectedFlow.id;
           const isExpanded = expandedFlowId === flow.id;
           const FlowIcon = MODULE_ICONS[flow.moduleId];
+          const roleMeta = ROLE_META[flow.requiredRole];
           return (
             <div
               key={flow.id}
@@ -206,16 +301,16 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
                 className="w-full px-2.5 py-2 flex items-start justify-between gap-2 text-left cursor-pointer"
                 title={isExpanded ? 'Nhấn để đóng danh sách bước' : 'Nhấn để mở danh sách bước'}
               >
-                <div className="flex items-start gap-2 min-w-0">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
                   <FlowIcon
                     className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
                       isSelected ? 'text-rose-500' : 'text-[#154296] dark:text-blue-400'
                     }`}
                   />
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span
-                        className={`text-[9px] font-mono font-extrabold px-1 py-0.2 rounded ${
+                        className={`text-[9px] font-mono font-extrabold px-1 py-0.2 rounded shrink-0 ${
                           flow.method === 'GET'
                             ? 'bg-sky-100 text-sky-700'
                             : flow.method === 'POST'
@@ -227,8 +322,16 @@ export const SidebarMenu: React.FC<SidebarMenuProps> = ({
                       </span>
                       <span className="text-xs font-extrabold truncate">{flow.name}</span>
                     </div>
-                    <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
-                      {flow.endpointTemplate}
+                    <div className="flex items-center justify-between gap-1.5 mt-0.5">
+                      <span className="text-[10px] font-mono text-slate-400 truncate">
+                        {flow.endpointTemplate}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0 rounded border text-[8.5px] font-extrabold uppercase shrink-0 ${roleMeta.pillClass}`}
+                        title={`Quyền yêu cầu: ${flow.requiredRole}`}
+                      >
+                        {roleMeta.short}
+                      </span>
                     </div>
                   </div>
                 </div>

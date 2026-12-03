@@ -20,6 +20,7 @@ import { SidebarMenu } from './components/SidebarMenu';
 import { TopologyDiagram } from './components/TopologyDiagram';
 import { OverviewPanel, type ExecutionResult } from './components/OverviewPanel';
 import { PacketStreamTable } from './components/PacketStreamTable';
+import { ResponseResultModal } from './components/ResponseResultModal';
 import type { Role } from './types/banking';
 
 interface ActorSession {
@@ -57,6 +58,87 @@ const LAYER_NAMES: Record<number, string> = {
   6: 'REPO',
   7: 'DB/ASYNC',
 };
+
+function extractErrorSummary(status: number, data: unknown): string {
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    const msg = obj.message || obj.error || obj.detail;
+    const code = obj.errorCode ? `[${String(obj.errorCode)}] ` : '';
+    if (typeof msg === 'string' && msg.trim()) return `${code}${msg}`;
+  }
+  if (status === 0) return 'Không thể kết nối tới Edge Gateway / Backend (:8081).';
+  return `Yêu cầu thất bại với mã HTTP ${status}.`;
+}
+
+function resolveFailureStop(
+  flow: BackendFlowOption,
+  status: number,
+  data: unknown
+): { stopStepIndex: number; failedNodeId: NodeId; errorMessage: string } {
+  const payloadUpper = JSON.stringify(data ?? '').toUpperCase();
+  let targetNode: NodeId = 'service';
+
+  if (status === 0 || status === 502 || status === 503 || status === 504) {
+    targetNode = 'gateway';
+  } else if (status === 429) {
+    targetNode = flow.nodeMeta.usesRedis ? 'redis' : 'security';
+  } else if (status === 401 || status === 403) {
+    targetNode = 'security';
+  } else if (status === 400 || status === 422) {
+    if (
+      payloadUpper.includes('SQL') ||
+      payloadUpper.includes('CONSTRAINT') ||
+      payloadUpper.includes('POSTGRES')
+    ) {
+      targetNode = 'postgres';
+    } else if (
+      payloadUpper.includes('VALIDATION') ||
+      payloadUpper.includes('VALID') ||
+      payloadUpper.includes('JSON') ||
+      payloadUpper.includes('MISSING') ||
+      payloadUpper.includes('TYPE_MISMATCH')
+    ) {
+      targetNode = 'controller';
+    } else {
+      targetNode = flow.steps.some((s) => s.nodeId === 'service') ? 'service' : 'controller';
+    }
+  } else if (status === 404 || status === 409) {
+    if (payloadUpper.includes('SQL') || payloadUpper.includes('CONSTRAINT') || payloadUpper.includes('LOCK')) {
+      targetNode = 'postgres';
+    } else {
+      targetNode = flow.steps.some((s) => s.nodeId === 'service') ? 'service' : 'controller';
+    }
+  } else if (status >= 500) {
+    if (
+      payloadUpper.includes('SQL') ||
+      payloadUpper.includes('JDBC') ||
+      payloadUpper.includes('HIBERNATE') ||
+      payloadUpper.includes('POSTGRES') ||
+      payloadUpper.includes('CONSTRAINT')
+    ) {
+      targetNode = 'postgres';
+    } else if (payloadUpper.includes('KAFKA')) {
+      targetNode = 'kafka';
+    } else {
+      targetNode = flow.steps.some((s) => s.nodeId === 'service') ? 'service' : 'gateway';
+    }
+  }
+
+  let stopStepIndex = flow.steps.findIndex((s) => s.edgeKind !== 'response' && s.nodeId === targetNode);
+  if (stopStepIndex < 0) {
+    const lastOutboundIdx = flow.steps.reduce(
+      (acc, s, idx) => (s.edgeKind !== 'response' ? idx : acc),
+      0
+    );
+    stopStepIndex = lastOutboundIdx;
+  }
+
+  return {
+    stopStepIndex,
+    failedNodeId: flow.steps[stopStepIndex]?.nodeId ?? targetNode,
+    errorMessage: extractErrorSummary(status, data),
+  };
+}
 
 export function App() {
   const defaultFlow = BACKEND_MODULES[4].options[0]; // Transfer ACID flow
@@ -155,6 +237,8 @@ export function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<NodeId | null>('frontend');
   const [executionStatus, setExecutionStatus] = useState<'idle' | 'running' | 'success' | 'error'>('idle');
   const [executionResult, setExecutionResult] = useState<ExecutionResult | null>(null);
+  const [failedStepIndex, setFailedStepIndex] = useState<number | null>(null);
+  const [showResponseModal, setShowResponseModal] = useState(false);
 
   // Backend mode & session
   const [backendOnline, setBackendOnline] = useState<boolean>(false);
@@ -183,6 +267,7 @@ export function App() {
   );
 
   const timerRef = useRef<number | null>(null);
+  const runTokenRef = useRef<number>(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const checkBackendHealth = useCallback(async () => {
@@ -228,6 +313,7 @@ export function App() {
   }, []);
 
   const handleSelectFlow = (flow: BackendFlowOption) => {
+    runTokenRef.current += 1;
     if (timerRef.current) window.clearTimeout(timerRef.current);
     setSelectedFlow(flow);
     setCurrentStepIndex(0);
@@ -235,6 +321,8 @@ export function App() {
     setSelectedNodeId(flow.steps[0]?.nodeId ?? 'frontend');
     setExecutionStatus('idle');
     setExecutionResult(null);
+    setFailedStepIndex(null);
+    setShowResponseModal(false);
     setPathParams(flow.defaultPathParams ?? {});
     setQueryParams(flow.defaultQueryParams ?? {});
     setBodyText(flow.defaultBody ? JSON.stringify(flow.defaultBody, null, 2) : '');
@@ -283,27 +371,155 @@ export function App() {
 
   const handleRunFlow = async () => {
     if (timerRef.current) window.clearTimeout(timerRef.current);
+    const activeRunToken = runTokenRef.current + 1;
+    runTokenRef.current = activeRunToken;
 
     setExecutionStatus('running');
+    setExecutionResult(null);
+    setFailedStepIndex(null);
+    setShowResponseModal(false);
     setIsPlaying(true);
     setCurrentStepIndex(0);
     setSelectedNodeId(selectedFlow.steps[0]?.nodeId ?? 'frontend');
 
+    const correlationId = `SIM-CORR-${Date.now().toString().slice(-6)}`;
+    const started = performance.now();
+
+    const stopImmediatelyWithError = (
+      rawResult: Omit<ExecutionResult, 'failedStepNumber' | 'failedStepTitle' | 'failedNodeId' | 'errorMessage'>,
+      overrideStop?: { stopStepIndex: number; failedNodeId: NodeId; errorMessage: string }
+    ) => {
+      if (runTokenRef.current !== activeRunToken) return;
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+      const stopInfo =
+        overrideStop ?? resolveFailureStop(selectedFlow, rawResult.status, rawResult.data);
+      const stoppedStep = selectedFlow.steps[stopInfo.stopStepIndex];
+      setIsPlaying(false);
+      setCurrentStepIndex(stopInfo.stopStepIndex);
+      setFailedStepIndex(stopInfo.stopStepIndex);
+      setSelectedNodeId(stopInfo.failedNodeId);
+      setExecutionStatus('error');
+      setExecutionResult({
+        ...rawResult,
+        failedStepNumber: stoppedStep?.stepNumber ?? stopInfo.stopStepIndex + 1,
+        failedStepTitle: stoppedStep?.title ?? stopInfo.failedNodeId,
+        failedNodeId: stopInfo.failedNodeId,
+        errorMessage: stopInfo.errorMessage,
+      });
+      setShowResponseModal(true);
+    };
+
+    // Pre-flight check 1: Empty required path parameters
+    const missingPath = Object.entries(pathParams).find(([, val]) => !val.trim());
+    if (missingPath) {
+      const ctrlIdx = Math.max(
+        0,
+        selectedFlow.steps.findIndex((s) => s.nodeId === 'controller' && s.edgeKind !== 'response')
+      );
+      timerRef.current = window.setTimeout(() => {
+        stopImmediatelyWithError(
+          {
+            mode: backendOnline && !actorSession?.isSimulated ? 'live' : 'simulated',
+            status: 400,
+            durationMs: Math.round(performance.now() - started),
+            correlationId,
+            headers: {},
+            data: {
+              success: false,
+              errorCode: 'MISSING_PATH_PARAMETER',
+              message: `Thiếu tham số bắt buộc "{${missingPath[0]}}" trên URL.`,
+            },
+            executedAt: new Date().toISOString(),
+          },
+          {
+            stopStepIndex: ctrlIdx,
+            failedNodeId: selectedFlow.steps[ctrlIdx]?.nodeId ?? 'controller',
+            errorMessage: `Thiếu tham số bắt buộc "{${missingPath[0]}}" trên đường dẫn ${selectedFlow.endpointTemplate}.`,
+          }
+        );
+      }, 220);
+      return;
+    }
+
+    // Pre-flight check 2: Malformed JSON body for mutation requests
+    let parsedBody: unknown = undefined;
+    if (selectedFlow.method !== 'GET' && bodyText.trim()) {
+      try {
+        parsedBody = JSON.parse(bodyText);
+      } catch (syntaxErr) {
+        const ctrlIdx = Math.max(
+          0,
+          selectedFlow.steps.findIndex((s) => s.nodeId === 'controller' && s.edgeKind !== 'response')
+        );
+        const detail = syntaxErr instanceof Error ? syntaxErr.message : 'Cú pháp JSON không hợp lệ';
+        timerRef.current = window.setTimeout(() => {
+          stopImmediatelyWithError(
+            {
+              mode: backendOnline && !actorSession?.isSimulated ? 'live' : 'simulated',
+              status: 400,
+              durationMs: Math.round(performance.now() - started),
+              correlationId,
+              headers: {},
+              data: {
+                success: false,
+                errorCode: 'INVALID_JSON_PAYLOAD',
+                message: `Payload JSON không hợp lệ tại tầng @Valid Controller: ${detail}`,
+              },
+              executedAt: new Date().toISOString(),
+            },
+            {
+              stopStepIndex: ctrlIdx,
+              failedNodeId: selectedFlow.steps[ctrlIdx]?.nodeId ?? 'controller',
+              errorMessage: `Payload JSON không hợp lệ: ${detail}`,
+            }
+          );
+        }, 220);
+        return;
+      }
+    }
+
     const shouldCallLive = backendOnline && !actorSession?.isSimulated;
+
+    // Pre-flight check 3 (Simulator Mode): Explicit Actor Role Mismatch -> Fail immediately at Security
+    if (!shouldCallLive && actorSession) {
+      const deniedByAdmin = selectedFlow.requiredRole === 'ADMIN' && actorSession.role !== 'ADMIN';
+      const deniedByStaff =
+        selectedFlow.requiredRole === 'STAFF / ADMIN' && actorSession.role === 'CUSTOMER';
+      if (deniedByAdmin || deniedByStaff) {
+        const secIdx = selectedFlow.steps.findIndex(
+          (s) => s.nodeId === 'security' && s.edgeKind !== 'response'
+        );
+        const stopAt = secIdx >= 0 ? secIdx : Math.min(1, selectedFlow.steps.length - 1);
+        timerRef.current = window.setTimeout(() => {
+          stopImmediatelyWithError(
+            {
+              mode: 'simulated',
+              status: 403,
+              durationMs: 14,
+              correlationId,
+              headers: {},
+              data: {
+                success: false,
+                errorCode: 'ACCESS_DENIED',
+                message: `Tài khoản ${actorSession.username} (${actorSession.role}) không đủ quyền "${selectedFlow.requiredRole}".`,
+              },
+              executedAt: new Date().toISOString(),
+            },
+            {
+              stopStepIndex: stopAt,
+              failedNodeId: selectedFlow.steps[stopAt]?.nodeId ?? 'security',
+              errorMessage: `Từ chối truy cập (403 Forbidden): cần quyền ${selectedFlow.requiredRole}.`,
+            }
+          );
+        }, Math.round(450 / speedMultiplier));
+        return;
+      }
+    }
+
+    let resolvedLive: ExecutionResult | null = null;
     let livePromise: Promise<ExecutionResult> | null = null;
 
     if (shouldCallLive) {
-      const started = performance.now();
-      const correlationId = `SIM-CORR-${Date.now().toString().slice(-6)}`;
-      let parsedBody: unknown = undefined;
-      if (selectedFlow.method !== 'GET' && bodyText.trim()) {
-        try {
-          parsedBody = JSON.parse(bodyText);
-        } catch {
-          parsedBody = bodyText;
-        }
-      }
-
       const headers: Record<string, string> = { 'X-Correlation-Id': correlationId };
       if (selectedFlow.defaultHeaders?.['Idempotency-Key']) {
         headers['Idempotency-Key'] = idempotencyKey;
@@ -325,19 +541,23 @@ export function App() {
           data: parsedBody,
           headers,
         })
-        .then((res) => ({
-          mode: 'live' as const,
-          status: res.status,
-          durationMs: Math.round(performance.now() - started),
-          correlationId: (res.headers['x-correlation-id'] as string) || correlationId,
-          headers: (res.headers as Record<string, string>) || {},
-          data: res.data,
-          executedAt: new Date().toISOString(),
-        }))
+        .then((res) => {
+          const out: ExecutionResult = {
+            mode: 'live',
+            status: res.status,
+            durationMs: Math.round(performance.now() - started),
+            correlationId: (res.headers['x-correlation-id'] as string) || correlationId,
+            headers: (res.headers as Record<string, string>) || {},
+            data: res.data,
+            executedAt: new Date().toISOString(),
+          };
+          resolvedLive = out;
+          return out;
+        })
         .catch((err) => {
           const errInfo = extractErrorPayload(err);
-          return {
-            mode: 'live' as const,
+          const out: ExecutionResult = {
+            mode: 'live',
             status: errInfo.status,
             durationMs: Math.round(performance.now() - started),
             correlationId: errInfo.headers['x-correlation-id'] || correlationId,
@@ -345,29 +565,80 @@ export function App() {
             data: errInfo.data,
             executedAt: new Date().toISOString(),
           };
+          resolvedLive = out;
+          return out;
         });
     }
 
     const baseDelay = 700 / speedMultiplier;
     const totalSteps = selectedFlow.steps.length;
+    const lastOutboundIdx = selectedFlow.steps.reduce(
+      (acc, s, idx) => (s.edgeKind !== 'response' ? idx : acc),
+      0
+    );
+
+    const finishSuccess = (finalRes: ExecutionResult) => {
+      if (runTokenRef.current !== activeRunToken) return;
+      setIsPlaying(false);
+      setExecutionResult(finalRes);
+      setExecutionStatus('success');
+      setShowResponseModal(true);
+    };
 
     const advanceStep = async (stepIdx: number) => {
+      if (runTokenRef.current !== activeRunToken) return;
+
+      // Fail-fast if live API already returned an error before reaching/passing failing node
+      if (resolvedLive && (resolvedLive.status < 200 || resolvedLive.status >= 300)) {
+        const stopInfo = resolveFailureStop(selectedFlow, resolvedLive.status, resolvedLive.data);
+        if (stepIdx >= stopInfo.stopStepIndex) {
+          stopImmediatelyWithError(resolvedLive, stopInfo);
+          return;
+        }
+      }
+
+      // Hold right at the deepest backend/DB step until live request finishes, never enter return flow on error
+      let activeRes = resolvedLive;
+      if (stepIdx === lastOutboundIdx && livePromise && !activeRes) {
+        activeRes = await livePromise;
+        if (runTokenRef.current !== activeRunToken) return;
+      }
+
+      if (activeRes && (activeRes.status < 200 || activeRes.status >= 300)) {
+        const stopInfo = resolveFailureStop(selectedFlow, activeRes.status, activeRes.data);
+        stopImmediatelyWithError(activeRes, stopInfo);
+        return;
+      }
+
       if (stepIdx < totalSteps - 1) {
         timerRef.current = window.setTimeout(() => {
+          if (runTokenRef.current !== activeRunToken) return;
+
+          if (resolvedLive && (resolvedLive.status < 200 || resolvedLive.status >= 300)) {
+            const stopInfo = resolveFailureStop(selectedFlow, resolvedLive.status, resolvedLive.data);
+            if (stepIdx + 1 >= stopInfo.stopStepIndex) {
+              stopImmediatelyWithError(resolvedLive, stopInfo);
+              return;
+            }
+          }
+
           const nextIdx = stepIdx + 1;
           setCurrentStepIndex(nextIdx);
           setSelectedNodeId(selectedFlow.steps[nextIdx].nodeId);
           advanceStep(nextIdx);
         }, baseDelay);
       } else {
-        setIsPlaying(false);
         if (livePromise) {
-          const res = await livePromise;
-          setExecutionResult(res);
-          setExecutionStatus(res.status >= 200 && res.status < 300 ? 'success' : 'error');
+          const res = activeRes ?? (await livePromise);
+          if (runTokenRef.current !== activeRunToken) return;
+          if (res.status >= 200 && res.status < 300) {
+            finishSuccess(res);
+          } else {
+            stopImmediatelyWithError(res);
+          }
         } else {
           const totalSimMs = selectedFlow.steps.reduce((acc, s) => acc + s.durationMs, 0);
-          setExecutionResult({
+          finishSuccess({
             mode: 'simulated',
             status: selectedFlow.simulatedResponse.status,
             durationMs: totalSimMs,
@@ -376,7 +647,6 @@ export function App() {
             data: selectedFlow.simulatedResponse.body,
             executedAt: new Date().toISOString(),
           });
-          setExecutionStatus('success');
         }
       }
     };
@@ -385,15 +655,19 @@ export function App() {
   };
 
   const handleReset = () => {
+    runTokenRef.current += 1;
     if (timerRef.current) window.clearTimeout(timerRef.current);
     setIsPlaying(false);
     setCurrentStepIndex(0);
     setSelectedNodeId(selectedFlow.steps[0]?.nodeId ?? 'frontend');
     setExecutionStatus('idle');
     setExecutionResult(null);
+    setFailedStepIndex(null);
+    setShowResponseModal(false);
   };
 
   const handleStepForward = () => {
+    runTokenRef.current += 1;
     if (timerRef.current) window.clearTimeout(timerRef.current);
     setIsPlaying(false);
     const next = Math.min(selectedFlow.steps.length - 1, currentStepIndex + 1);
@@ -412,6 +686,7 @@ export function App() {
           executedAt: new Date().toISOString(),
         });
       }
+      setShowResponseModal(true);
     }
   };
 
@@ -684,6 +959,8 @@ export function App() {
                 onJumpToStep={handleJumpToStep}
                 executionStatus={executionStatus}
                 executionResult={executionResult}
+                failedStepIndex={failedStepIndex}
+                onOpenResponseModal={() => setShowResponseModal(true)}
                 resolvedUrl={resolvedUrl}
                 bodyText={bodyText}
                 authHeaderPreview={
@@ -810,6 +1087,22 @@ export function App() {
           )}
         </div>
       </div>
+
+      <ResponseResultModal
+        isOpen={showResponseModal}
+        onClose={() => setShowResponseModal(false)}
+        flow={selectedFlow}
+        resolvedUrl={resolvedUrl}
+        executionResult={executionResult}
+        executionStatus={executionStatus}
+        actorSummary={
+          actorSession
+            ? `${actorSession.username} (${actorSession.role})`
+            : 'Anonymous (Public / Simulator)'
+        }
+        currentStepIndex={currentStepIndex}
+        darkMode={darkMode}
+      />
     </div>
   );
 }

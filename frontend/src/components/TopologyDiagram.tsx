@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -41,11 +42,14 @@ import {
   DIAGRAM_CANVAS_W,
   NODE_CENTER_META,
   buildTopologyForFlow,
+  computeZoneBoxes,
   getDiagramNodeInfo,
+  getNodeZone,
   resolveVisualNodeForStep,
   type DiagramEdgeConfig,
   type DiagramNodeConfig,
   type DiagramNodeId,
+  type DiagramZoneId,
   type FlowTopologySpec,
 } from '../data/flowTopologies';
 import type { ExecutionResult } from './OverviewPanel';
@@ -58,6 +62,8 @@ interface TopologyDiagramProps {
   onJumpToStep: (idx: number) => void;
   executionStatus: 'idle' | 'running' | 'success' | 'error';
   executionResult: ExecutionResult | null;
+  failedStepIndex?: number | null;
+  onOpenResponseModal?: () => void;
   resolvedUrl: string;
   bodyText: string;
   authHeaderPreview: string;
@@ -86,6 +92,61 @@ const KIND_COLORS: Record<EdgeKind, string> = {
   sql: '#ea580c',
   async: '#7c3aed',
   response: '#059669',
+};
+
+const ZONE_STYLES: Record<
+  DiagramZoneId,
+  {
+    strokeLight: string;
+    strokeDark: string;
+    fillLight: string;
+    fillDark: string;
+    badgeBgLight: string;
+    badgeBgDark: string;
+    badgeTextLight: string;
+    badgeTextDark: string;
+  }
+> = {
+  frontend: {
+    strokeLight: 'rgba(2, 132, 199, 0.45)',
+    strokeDark: 'rgba(56, 189, 248, 0.45)',
+    fillLight: 'rgba(14, 165, 233, 0.04)',
+    fillDark: 'rgba(14, 165, 233, 0.06)',
+    badgeBgLight: '#e0f2fe',
+    badgeBgDark: '#0c4a6e',
+    badgeTextLight: '#0369a1',
+    badgeTextDark: '#bae6fd',
+  },
+  backend: {
+    strokeLight: 'rgba(37, 99, 235, 0.42)',
+    strokeDark: 'rgba(96, 165, 250, 0.42)',
+    fillLight: 'rgba(37, 99, 235, 0.032)',
+    fillDark: 'rgba(37, 99, 235, 0.055)',
+    badgeBgLight: '#dbeafe',
+    badgeBgDark: '#1e3a8a',
+    badgeTextLight: '#1d4ed8',
+    badgeTextDark: '#bfdbfe',
+  },
+  database: {
+    strokeLight: 'rgba(217, 119, 6, 0.5)',
+    strokeDark: 'rgba(251, 191, 36, 0.45)',
+    fillLight: 'rgba(245, 158, 11, 0.045)',
+    fillDark: 'rgba(245, 158, 11, 0.06)',
+    badgeBgLight: '#fef3c7',
+    badgeBgDark: '#78350f',
+    badgeTextLight: '#b45309',
+    badgeTextDark: '#fde68a',
+  },
+  infra: {
+    strokeLight: 'rgba(124, 58, 237, 0.45)',
+    strokeDark: 'rgba(167, 139, 250, 0.45)',
+    fillLight: 'rgba(124, 58, 237, 0.04)',
+    fillDark: 'rgba(124, 58, 237, 0.06)',
+    badgeBgLight: '#ede9fe',
+    badgeBgDark: '#4c1d95',
+    badgeTextLight: '#6d28d9',
+    badgeTextDark: '#ddd6fe',
+  },
 };
 
 function computeConnector(
@@ -142,16 +203,35 @@ function resolveActiveEdge(
   activeNode: DiagramNodeId | null
 ): DiagramEdgeConfig | null {
   if (!step || !activeNode) return null;
+  const wantsReturn = step.edgeKind === 'response';
 
-  if (step.edgeKind === 'response') {
-    return topology.edges.find((e) => e.kind === 'response') || null;
+  if (stepIdx === 0) {
+    return (
+      topology.edges.find((e) => e.from === activeNode && e.direction !== 'return') ||
+      topology.edges[0] ||
+      null
+    );
   }
 
-  if (stepIdx > 0) {
-    const prevNode = resolveVisualNodeForStep(steps[stepIdx - 1], topology);
-    const exactMatch = topology.edges.find((e) => e.from === prevNode && e.to === activeNode);
-    if (exactMatch) return exactMatch;
-  }
+  const prevNode = resolveVisualNodeForStep(steps[stepIdx - 1], topology);
+
+  const exactDirMatch = topology.edges.find(
+    (e) =>
+      e.from === prevNode &&
+      e.to === activeNode &&
+      (wantsReturn ? e.direction === 'return' : e.direction !== 'return')
+  );
+  if (exactDirMatch) return exactDirMatch;
+
+  const exactPair = topology.edges.find((e) => e.from === prevNode && e.to === activeNode);
+  if (exactPair) return exactPair;
+
+  const dirToMatch = topology.edges.find(
+    (e) =>
+      e.to === activeNode &&
+      (wantsReturn ? e.direction === 'return' : e.direction !== 'return')
+  );
+  if (dirToMatch) return dirToMatch;
 
   const kindMatch = topology.edges.find(
     (e) => e.to === activeNode && e.kind === (step.edgeKind || 'internal')
@@ -196,6 +276,8 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   onJumpToStep,
   executionStatus,
   executionResult,
+  failedStepIndex,
+  onOpenResponseModal,
   resolvedUrl,
   bodyText,
   authHeaderPreview,
@@ -218,6 +300,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   onToggleFocusMode,
 }) => {
   const [viewMode, setViewMode] = useState<'network' | 'sequence'>('network');
+  const [directionFilter, setDirectionFilter] = useState<'all' | 'outbound' | 'return'>('all');
 
   // Build bespoke topology per flow/model
   const topology = useMemo(() => buildTopologyForFlow(flow), [flow]);
@@ -231,7 +314,10 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   const [positionsByFlow, setPositionsByFlow] = useState<
     Record<string, Partial<Record<DiagramNodeId, { x: number; y: number }>>>
   >({});
+  const [edgeCurvesByFlow, setEdgeCurvesByFlow] = useState<Record<string, Record<string, number>>>({});
   const [draggingNode, setDraggingNode] = useState<DiagramNodeId | null>(null);
+  const [draggingZone, setDraggingZone] = useState<DiagramZoneId | null>(null);
+  const [draggingEdge, setDraggingEdge] = useState<string | null>(null);
   const [inspectedNode, setInspectedNode] = useState<DiagramNodeId | null>(null);
   const [inspectorTab, setInspectorTab] = useState<'steps' | 'request' | 'response'>('steps');
 
@@ -260,6 +346,24 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     startClientY: number;
     origX: number;
     origY: number;
+    moved: boolean;
+  } | null>(null);
+
+  const zoneDragRef = useRef<{
+    zone: DiagramZoneId;
+    startClientX: number;
+    startClientY: number;
+    origPositions: Partial<Record<DiagramNodeId, { x: number; y: number }>>;
+    moved: boolean;
+  } | null>(null);
+
+  const edgeDragRef = useRef<{
+    edgeId: string;
+    startClientX: number;
+    startClientY: number;
+    origCurve: number;
+    ux: number;
+    uy: number;
     moved: boolean;
   } | null>(null);
 
@@ -302,8 +406,19 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     setZoom((prev) => Math.min(2.5, Math.max(0.5, Number((prev + delta).toFixed(2)))));
   };
 
+  const getSvgInverseScale = (svgEl: SVGSVGElement): { invScaleX: number; invScaleY: number } => {
+    const ctm = svgEl.getScreenCTM();
+    if (ctm && ctm.a > 0 && ctm.d > 0) {
+      return { invScaleX: 1 / ctm.a, invScaleY: 1 / ctm.d };
+    }
+    const rect = svgEl.getBoundingClientRect();
+    const uniformScale = Math.min(rect.width / DIAGRAM_CANVAS_W, rect.height / DIAGRAM_CANVAS_H);
+    const inv = uniformScale > 0 ? 1 / uniformScale : 1;
+    return { invScaleX: inv, invScaleY: inv };
+  };
+
   const handlePointerDownCanvas = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || nodeDragRef.current) return;
+    if (e.button !== 0 || nodeDragRef.current || zoneDragRef.current || edgeDragRef.current) return;
     panRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -311,6 +426,66 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
       origY: pan.y,
       moved: false,
     };
+  };
+
+  const getEdgeCurveOffset = (edge: DiagramEdgeConfig): number => {
+    const custom = edgeCurvesByFlow[flow.id]?.[edge.id];
+    return custom !== undefined ? custom : edge.curveOffset || 0;
+  };
+
+  const handleStartEdgeDrag = (edgeId: string, e: React.PointerEvent<SVGGElement>) => {
+    if (e.button !== 0 || nodeDragRef.current || zoneDragRef.current) return;
+    const edge = topology.edges.find((item) => item.id === edgeId);
+    if (!edge) return;
+    e.stopPropagation();
+
+    const fp = getNodePos(edge.from);
+    const tp = getNodePos(edge.to);
+    const fm = NODE_CENTER_META[edge.from];
+    const tm = NODE_CENTER_META[edge.to];
+    const dx = tp.x + tm.dx - (fp.x + fm.dx);
+    const dy = tp.y + tm.dy - (fp.y + fm.dy);
+    const dist = Math.hypot(dx, dy) || 1;
+
+    edgeDragRef.current = {
+      edgeId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origCurve: getEdgeCurveOffset(edge),
+      ux: dx / dist,
+      uy: dy / dist,
+      moved: false,
+    };
+    setDraggingEdge(edgeId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
+  };
+
+  const handleStartZoneDrag = (zone: DiagramZoneId, e: React.PointerEvent<SVGGElement>) => {
+    if (e.button !== 0 || nodeDragRef.current) return;
+    e.stopPropagation();
+    const origPositions: Partial<Record<DiagramNodeId, { x: number; y: number }>> = {};
+    for (const n of topology.nodes) {
+      if (getNodeZone(n.id) === zone) {
+        origPositions[n.id] = getNodePos(n.id);
+      }
+    }
+    zoneDragRef.current = {
+      zone,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origPositions,
+      moved: false,
+    };
+    setDraggingZone(zone);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
   };
 
   const handleStartNodeDrag = (nodeId: DiagramNodeId, e: React.PointerEvent<SVGGElement>) => {
@@ -343,18 +518,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
         ctx.moved = true;
       }
       if (ctx.moved) {
-        const ctm = svgRef.current.getScreenCTM();
-        let invScaleX = 1;
-        let invScaleY = 1;
-        if (ctm && ctm.a > 0 && ctm.d > 0) {
-          invScaleX = 1 / ctm.a;
-          invScaleY = 1 / ctm.d;
-        } else {
-          const rect = svgRef.current.getBoundingClientRect();
-          const uniformScale = Math.min(rect.width / DIAGRAM_CANVAS_W, rect.height / DIAGRAM_CANVAS_H);
-          invScaleX = uniformScale > 0 ? 1 / uniformScale : 1;
-          invScaleY = invScaleX;
-        }
+        const { invScaleX, invScaleY } = getSvgInverseScale(svgRef.current);
         const nextX = Math.round(ctx.origX + dxPx * invScaleX);
         const nextY = Math.round(ctx.origY + dyPx * invScaleY);
         setPositionsByFlow((prev) => ({
@@ -362,6 +526,62 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
           [flow.id]: {
             ...prev[flow.id],
             [ctx.nodeId]: { x: nextX, y: nextY },
+          },
+        }));
+      }
+      return;
+    }
+
+    // 1b. Group Dragging for Architectural Zone Frames (moves all child nodes together)
+    if (zoneDragRef.current && svgRef.current) {
+      const ctx = zoneDragRef.current;
+      const dxPx = e.clientX - ctx.startClientX;
+      const dyPx = e.clientY - ctx.startClientY;
+      if (!ctx.moved && Math.abs(dxPx) + Math.abs(dyPx) > 3) {
+        ctx.moved = true;
+      }
+      if (ctx.moved) {
+        const { invScaleX, invScaleY } = getSvgInverseScale(svgRef.current);
+        const deltaX = Math.round(dxPx * invScaleX);
+        const deltaY = Math.round(dyPx * invScaleY);
+        setPositionsByFlow((prev) => {
+          const nextFlowPos = { ...prev[flow.id] };
+          for (const [id, orig] of Object.entries(ctx.origPositions)) {
+            if (orig) {
+              nextFlowPos[id as DiagramNodeId] = {
+                x: orig.x + deltaX,
+                y: orig.y + deltaY,
+              };
+            }
+          }
+          return {
+            ...prev,
+            [flow.id]: nextFlowPos,
+          };
+        });
+      }
+      return;
+    }
+
+    // 1c. Curve Dragging for Individual Wires & Labels
+    if (edgeDragRef.current && svgRef.current) {
+      const ctx = edgeDragRef.current;
+      const dxPx = e.clientX - ctx.startClientX;
+      const dyPx = e.clientY - ctx.startClientY;
+      if (!ctx.moved && Math.abs(dxPx) + Math.abs(dyPx) > 2) {
+        ctx.moved = true;
+      }
+      if (ctx.moved) {
+        const { invScaleX, invScaleY } = getSvgInverseScale(svgRef.current);
+        const dxSvg = dxPx * invScaleX;
+        const dySvg = dyPx * invScaleY;
+        const normalShift = -ctx.uy * dxSvg + ctx.ux * dySvg;
+        const nextCurve = Math.round(Math.max(-340, Math.min(340, ctx.origCurve + normalShift * 2)));
+        setEdgeCurvesByFlow((prev) => ({
+          ...prev,
+          [flow.id]: {
+            ...prev[flow.id],
+            [ctx.edgeId]: nextCurve,
           },
         }));
       }
@@ -400,6 +620,18 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
       return;
     }
 
+    if (zoneDragRef.current) {
+      zoneDragRef.current = null;
+      setDraggingZone(null);
+      return;
+    }
+
+    if (edgeDragRef.current) {
+      edgeDragRef.current = null;
+      setDraggingEdge(null);
+      return;
+    }
+
     if (panRef.current?.moved) {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -415,6 +647,11 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setPositionsByFlow((prev) => {
+      const copy = { ...prev };
+      delete copy[flow.id];
+      return copy;
+    });
+    setEdgeCurvesByFlow((prev) => {
       const copy = { ...prev };
       delete copy[flow.id];
       return copy;
@@ -487,6 +724,13 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     ? resolveVisualNodeForStep(activeStep, topology)
     : null;
 
+  const failedDiagramNode: DiagramNodeId | null =
+    executionStatus === 'error'
+      ? failedStepIndex !== null && failedStepIndex !== undefined && flow.steps[failedStepIndex]
+        ? resolveVisualNodeForStep(flow.steps[failedStepIndex], topology)
+        : activeDiagramNode
+      : null;
+
   const visitedDiagramNodes = new Set(
     (currentStepIndex >= 0 ? flow.steps.slice(0, currentStepIndex + 1) : []).map((s) =>
       resolveVisualNodeForStep(s, topology)
@@ -507,37 +751,49 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
     activeDiagramNode
   );
 
+  const zoneBoxes = useMemo(() => {
+    return computeZoneBoxes(topology.nodes, getNodePos);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topology, positionsByFlow, flow.id]);
+
   const renderedEdges = useMemo(() => {
     return topology.edges.map((edge) => {
+      const customCurve = edgeCurvesByFlow[flow.id]?.[edge.id];
       const p = computeConnector(
         getNodePos(edge.from),
         getNodePos(edge.to),
         NODE_CENTER_META[edge.from],
         NODE_CENTER_META[edge.to],
-        edge.curveOffset || 0
+        customCurve !== undefined ? customCurve : edge.curveOffset || 0
       );
       return { ...edge, ...p };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topology, positionsByFlow, flow.id]);
+  }, [topology, positionsByFlow, edgeCurvesByFlow, flow.id]);
 
   const activePacketPath = useMemo(() => {
     if (!activeStep || !activeEdgeConfig) return null;
-    if (activeStep.edgeKind === 'response') {
-      const pts = topology.responsePathOrder
-        .filter((id) => topology.nodes.some((n) => n.id === id))
-        .map((id) => {
+
+    if (currentStepIndex > 0 && activeStep.edgeKind !== 'response') {
+      const prevNode = resolveVisualNodeForStep(flow.steps[currentStepIndex - 1], topology);
+      if (
+        prevNode === 'security' &&
+        activeDiagramNode === 'controller' &&
+        topology.nodes.some((n) => n.id === 'dto') &&
+        !topology.edges.some((e) => e.from === 'security' && e.to === 'controller')
+      ) {
+        const pts = (['security', 'dto', 'controller'] as DiagramNodeId[]).map((id) => {
           const p = getNodePos(id);
           const m = NODE_CENTER_META[id];
           return `${(p.x + m.dx).toFixed(1)} ${(p.y + m.dy).toFixed(1)}`;
         });
-      if (pts.length >= 2) {
         return {
           d: `M ${pts.join(' L ')}`,
-          kind: 'response' as EdgeKind,
+          kind: activeStep.edgeKind || 'internal',
         };
       }
     }
+
     const found = renderedEdges.find((e) => e.id === activeEdgeConfig.id);
     if (!found) return null;
     return {
@@ -545,7 +801,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
       kind: activeStep.edgeKind || found.kind,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeStep, activeEdgeConfig, renderedEdges, topology, positionsByFlow, flow.id]);
+  }, [activeStep, activeEdgeConfig, currentStepIndex, activeDiagramNode, renderedEdges, topology, positionsByFlow, flow.id]);
 
   const primaryStroke = darkMode ? '#60a5fa' : '#154296';
   const fillTint = darkMode ? '#1e3a8a' : '#dbeafe';
@@ -555,7 +811,8 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   const subLabelColor = darkMode ? '#94a3b8' : '#475569';
 
   const nodeHighlight = (nodeId: DiagramNodeId) => {
-    if (activeDiagramNode === nodeId) return executionStatus === 'error' ? '#dc2626' : '#2563eb';
+    if (failedDiagramNode === nodeId) return '#dc2626';
+    if (activeDiagramNode === nodeId) return '#2563eb';
     if (selectedDiagramNode === nodeId || draggingNode === nodeId) return '#d97706';
     if (visitedDiagramNodes.has(nodeId)) return '#059669';
     return primaryStroke;
@@ -625,11 +882,22 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
           </div>
         </div>
 
-        {/* Active Step Pill + Quick Run/Speed + Focus Mode + Native Fullscreen */}
+        {/* Active Step Pill + Direction Tag + Quick Run/Speed + Focus Mode + Native Fullscreen */}
         <div className="flex items-center gap-1.5 min-w-0">
           {activeStep ? (
-            <div className="px-2.5 py-1 rounded border border-blue-300 bg-blue-50 text-[#154296] text-[11px] font-mono font-bold truncate max-w-[290px]">
-              [{activeStep.stepNumber}/{flow.steps.length}] {activeStep.title}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`px-1.5 py-1 rounded text-[9.5px] font-extrabold uppercase shrink-0 border ${
+                  activeStep.edgeKind === 'response'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                    : 'bg-amber-50 border-amber-300 text-amber-800'
+                }`}
+              >
+                {activeStep.edgeKind === 'response' ? '← Luồng về' : '→ Luồng đi'}
+              </span>
+              <div className="px-2.5 py-1 rounded border border-blue-300 bg-blue-50 text-[#154296] text-[11px] font-mono font-bold truncate max-w-[230px]">
+                [{activeStep.stepNumber}/{flow.steps.length}] {activeStep.title}
+              </div>
             </div>
           ) : (
             <div className="px-2.5 py-1 rounded border border-slate-200 bg-white/90 text-slate-500 text-[11px] font-mono truncate">
@@ -663,6 +931,22 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
             </button>
           </div>
 
+          {executionResult && onOpenResponseModal && (
+            <button
+              type="button"
+              onClick={onOpenResponseModal}
+              className={`px-2.5 py-1 rounded border text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition-colors shrink-0 ${
+                executionStatus === 'error'
+                  ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700'
+                  : 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700'
+              }`}
+              title="Mở bảng kết quả Response JSON & Chi tiết HTTP"
+            >
+              <FileJson2 className="h-3.5 w-3.5" />
+              <span>Response ({executionResult.status || 'ERR'})</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleFocusMode}
@@ -692,6 +976,89 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
         </div>
       </div>
 
+      {/* Direction Filter & Visual Legend Bar (Luồng Đi vs Luồng Về) */}
+      {viewMode === 'network' && (
+        <div className="px-3 pb-1.5 flex flex-wrap items-center justify-between gap-2 z-10">
+          {executionStatus === 'error' && executionResult && (
+            <div className="w-full px-3 py-1.5 rounded border border-rose-300 bg-rose-50 dark:bg-rose-950/60 dark:border-rose-700 text-rose-900 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2 shadow-xs">
+              <div className="flex items-center gap-2 text-[11px] font-bold min-w-0">
+                <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span className="truncate">
+                  DỪNG TẠI BƯỚC #{executionResult.failedStepNumber ?? currentStepIndex + 1} (
+                  {executionResult.failedNodeId || failedDiagramNode || 'backend'}):{' '}
+                  {executionResult.errorMessage || `HTTP ${executionResult.status}`}
+                </span>
+              </div>
+              {onOpenResponseModal && (
+                <button
+                  type="button"
+                  onClick={onOpenResponseModal}
+                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold uppercase cursor-pointer shrink-0"
+                >
+                  Xem Bảng Response
+                </button>
+              )}
+            </div>
+          )}
+          <div className="inline-flex items-center gap-1 bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 rounded px-1.5 py-0.5 shadow-2xs">
+            <button
+              type="button"
+              onClick={() => setDirectionFilter('all')}
+              className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer transition-colors ${
+                directionFilter === 'all'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              Đi + Về
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDirectionFilter('outbound');
+                const firstOut = flow.steps.findIndex((s) => s.edgeKind !== 'response');
+                if (firstOut >= 0 && activeStep?.edgeKind === 'response') onJumpToStep(firstOut);
+              }}
+              className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer transition-colors flex items-center gap-1 ${
+                directionFilter === 'outbound'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-blue-700 hover:bg-blue-50'
+              }`}
+              title="Chỉ làm nổi bật Luồng Đi (Request vào Gateway → Backend → DB)"
+            >
+              <span>→ Luồng Đi (Request)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDirectionFilter('return');
+                const respIdx = flow.steps.findIndex((s) => s.edgeKind === 'response');
+                if (respIdx >= 0) onJumpToStep(respIdx);
+              }}
+              className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer transition-colors flex items-center gap-1 ${
+                directionFilter === 'return'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-emerald-700 hover:bg-emerald-50'
+              }`}
+              title="Chỉ làm nổi bật Luồng Về (DB Result → Controller → Response trả Frontend)"
+            >
+              <span>← Luồng Về (Response)</span>
+            </button>
+          </div>
+
+          <div className="hidden lg:flex items-center gap-3 text-[10px] font-semibold text-slate-600 dark:text-slate-300 bg-white/85 dark:bg-slate-900/80 px-2.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-5 h-0.5 bg-blue-600 inline-block relative" />
+              <span>Luồng Đi (Request / SQL)</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-5 border-t-2 border-dashed border-emerald-500 inline-block" />
+              <span className="text-emerald-700 dark:text-emerald-400 font-bold">Luồng Về (DB Result / JSON Response)</span>
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* VIEW 1: PER-FLOW GRANULAR BACKEND TOPOLOGY */}
       {viewMode === 'network' ? (
         <div
@@ -703,14 +1070,14 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
           onPointerCancel={handlePointerUpCanvas}
           onDoubleClick={handleResetView}
           className={`relative flex-1 overflow-hidden flex items-center justify-center p-2 touch-none ${
-            draggingNode || isPanning ? 'cursor-grabbing' : 'cursor-grab'
+            draggingNode || draggingZone || draggingEdge || isPanning ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
           <div
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: 'center center',
-              transition: isPanning || draggingNode ? 'none' : 'transform 0.12s ease-out',
+              transition: isPanning || draggingNode || draggingZone || draggingEdge ? 'none' : 'transform 0.12s ease-out',
             }}
             className="w-full h-full flex items-center justify-center"
           >
@@ -724,6 +1091,9 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                 <marker id="iso-arrow-muted" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
                   <path d="M 0 0.5 L 6 3 L 0 5.5 z" fill="#93c5fd" />
                 </marker>
+                <marker id="iso-arrow-error" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                  <path d="M 0 0.5 L 6.5 3.5 L 0 6.5 z" fill="#dc2626" />
+                </marker>
                 {Object.entries(KIND_COLORS).map(([k, color]) => (
                   <marker key={k} id={`iso-arrow-${k}`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
                     <path d="M 0 0.5 L 6.5 3.5 L 0 6.5 z" fill={color} />
@@ -731,79 +1101,170 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                 ))}
               </defs>
 
-              {/* Layer 1: Base Per-Flow Dashed Links */}
-              {renderedEdges.map((edge) => {
-                const isResponse = edge.kind === 'response';
-                const isAsyncEdge = edge.kind === 'async';
-                const strokeCol = isResponse
-                  ? '#86efac'
-                  : isAsyncEdge
-                  ? '#c4b5fd'
-                  : '#93c5fd';
+              {/* Layer 0: Dynamic Architectural Zone Boundaries (Frontend | Backend | Database | Cache & Kafka) */}
+              {zoneBoxes.map((box) => {
+                const st = ZONE_STYLES[box.zone];
+                const isZoneDragging = draggingZone === box.zone;
+                const stroke = darkMode ? st.strokeDark : st.strokeLight;
+                const fill = darkMode ? st.fillDark : st.fillLight;
+                const badgeBg = darkMode ? st.badgeBgDark : st.badgeBgLight;
+                const badgeText = darkMode ? st.badgeTextDark : st.badgeTextLight;
+                const pillW = Math.round(box.title.length * 6.3 + 34);
                 return (
-                  <path
-                    key={edge.id}
-                    d={edge.d}
-                    fill="none"
-                    stroke={strokeCol}
-                    strokeWidth={isResponse ? '1.6' : '1.7'}
-                    strokeDasharray={edge.dashed || isResponse || isAsyncEdge ? '5 4' : '4 3'}
-                    markerEnd={
-                      isResponse
-                        ? 'url(#iso-arrow-response)'
-                        : isAsyncEdge
-                        ? 'url(#iso-arrow-async)'
-                        : 'url(#iso-arrow-muted)'
-                    }
-                    opacity={0.85}
-                  />
+                  <g
+                    key={`zone-${box.zone}`}
+                    onPointerDown={(e) => handleStartZoneDrag(box.zone, e)}
+                    className={isZoneDragging ? 'cursor-grabbing' : 'cursor-grab'}
+                  >
+                    <rect
+                      x={box.x}
+                      y={box.y}
+                      width={box.w}
+                      height={box.h}
+                      rx={14}
+                      ry={14}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth={isZoneDragging ? 2.4 : 1.6}
+                      strokeDasharray={isZoneDragging ? undefined : '6 4'}
+                    />
+                    <rect
+                      x={box.x + 14}
+                      y={box.y - 10}
+                      width={pillW}
+                      height={20}
+                      rx={6}
+                      fill={badgeBg}
+                      stroke={stroke}
+                      strokeWidth={isZoneDragging ? 1.8 : 1.2}
+                    />
+                    <text
+                      x={box.x + 22}
+                      y={box.y + 3.2}
+                      textAnchor="start"
+                      fontSize="9.5"
+                      fontWeight="800"
+                      fontFamily="JetBrains Mono"
+                      fill={badgeText}
+                      style={{ pointerEvents: 'none' }}
+                    >
+                      {`⠿ ${box.title}`}
+                    </text>
+                  </g>
                 );
               })}
 
-              {/* Layer 2: Active Step Animated Marching Edge + Travelling Packet */}
+              {/* Layer 1: Base Per-Flow Links (Draggable Outbound Request vs Dashed Emerald Return) */}
+              {renderedEdges.map((edge) => {
+                const isResponse = edge.direction === 'return' || edge.kind === 'response';
+                const isAsyncEdge = edge.kind === 'async';
+                const isHttpEdge = edge.kind === 'http';
+                const isSqlEdge = edge.kind === 'sql';
+                const isEdgeDragging = draggingEdge === edge.id;
+                const dimmed =
+                  (directionFilter === 'outbound' && isResponse) ||
+                  (directionFilter === 'return' && !isResponse);
+
+                const strokeCol = isResponse
+                  ? '#10b981'
+                  : isAsyncEdge
+                  ? '#8b5cf6'
+                  : isHttpEdge
+                  ? '#f59e0b'
+                  : isSqlEdge
+                  ? '#f97316'
+                  : '#60a5fa';
+
+                return (
+                  <g
+                    key={edge.id}
+                    onPointerDown={(e) => handleStartEdgeDrag(edge.id, e)}
+                    className={isEdgeDragging ? 'cursor-grabbing' : 'cursor-grab'}
+                  >
+                    <path d={edge.d} fill="none" stroke="transparent" strokeWidth={14} />
+                    <path
+                      d={edge.d}
+                      fill="none"
+                      stroke={strokeCol}
+                      strokeWidth={isEdgeDragging ? '3' : isResponse ? '2.1' : '1.9'}
+                      strokeDasharray={isResponse || isAsyncEdge || edge.dashed ? '6 4' : undefined}
+                      markerEnd={
+                        isResponse
+                          ? 'url(#iso-arrow-response)'
+                          : isAsyncEdge
+                          ? 'url(#iso-arrow-async)'
+                          : isHttpEdge
+                          ? 'url(#iso-arrow-http)'
+                          : isSqlEdge
+                          ? 'url(#iso-arrow-sql)'
+                          : 'url(#iso-arrow-internal)'
+                      }
+                      opacity={isEdgeDragging ? 1 : dimmed ? 0.14 : isResponse ? 0.92 : 0.85}
+                    />
+                  </g>
+                );
+              })}
+
+              {/* Layer 2: Active Step Animated Marching Edge + Travelling Packet (Turns Crimson on Error Stop) */}
               {activePacketPath && (
-                <g>
+                <g style={{ pointerEvents: 'none' }}>
                   <path
                     d={activePacketPath.d}
                     fill="none"
-                    stroke={KIND_COLORS[activePacketPath.kind]}
+                    stroke={executionStatus === 'error' ? '#dc2626' : KIND_COLORS[activePacketPath.kind]}
                     strokeWidth="3.2"
-                    className="animate-dash-march"
-                    markerEnd={`url(#iso-arrow-${activePacketPath.kind})`}
+                    className={executionStatus === 'error' ? undefined : 'animate-dash-march'}
+                    markerEnd={
+                      executionStatus === 'error'
+                        ? 'url(#iso-arrow-error)'
+                        : `url(#iso-arrow-${activePacketPath.kind})`
+                    }
                   />
-                  <circle r="6.5" fill={KIND_COLORS[activePacketPath.kind]} opacity="0.28">
-                    <animateMotion dur={packetAnimDuration} repeatCount="indefinite" path={activePacketPath.d} />
-                  </circle>
-                  <circle
-                    r="4"
-                    fill="#ffffff"
-                    stroke={KIND_COLORS[activePacketPath.kind]}
-                    strokeWidth="2.4"
-                  >
-                    <animateMotion dur={packetAnimDuration} repeatCount="indefinite" path={activePacketPath.d} />
-                  </circle>
+                  {executionStatus !== 'error' && (
+                    <>
+                      <circle r="6.5" fill={KIND_COLORS[activePacketPath.kind]} opacity="0.28">
+                        <animateMotion dur={packetAnimDuration} repeatCount="indefinite" path={activePacketPath.d} />
+                      </circle>
+                      <circle
+                        r="4"
+                        fill="#ffffff"
+                        stroke={KIND_COLORS[activePacketPath.kind]}
+                        strokeWidth="2.4"
+                      >
+                        <animateMotion dur={packetAnimDuration} repeatCount="indefinite" path={activePacketPath.d} />
+                      </circle>
+                    </>
+                  )}
                 </g>
               )}
 
-              {/* Layer 3: Edge Info Pills rendered ABOVE all wires & packets */}
+              {/* Layer 3: Draggable Edge Info Pills rendered ABOVE all wires & packets */}
               {renderedEdges.map((edge) => {
                 if (!edge.label) return null;
-                const isResponse = edge.kind === 'response';
+                const isResponse = edge.direction === 'return' || edge.kind === 'response';
                 const isAsyncEdge = edge.kind === 'async';
                 const isActiveEdge = activeEdgeConfig?.id === edge.id;
-                const strokeCol = isActiveEdge
+                const isEdgeDragging = draggingEdge === edge.id;
+                const dimmed =
+                  (directionFilter === 'outbound' && isResponse) ||
+                  (directionFilter === 'return' && !isResponse);
+                const strokeCol = isEdgeDragging
+                  ? '#d97706'
+                  : isActiveEdge
                   ? KIND_COLORS[activeStep?.edgeKind || edge.kind]
                   : isResponse
-                  ? '#4ade80'
+                  ? '#10b981'
                   : isAsyncEdge
-                  ? '#a78bfa'
-                  : '#60a5fa';
-                const pillWidth = Math.max(58, Math.round(edge.label.length * 5.8 + 16));
+                  ? '#8b5cf6'
+                  : '#3b82f6';
+                const pillWidth = Math.max(64, Math.round(edge.label.length * 5.8 + 16));
                 return (
                   <g
                     key={`lbl-${edge.id}`}
                     transform={`translate(${edge.midX.toFixed(1)}, ${edge.midY.toFixed(1)})`}
-                    className="pointer-events-none"
+                    opacity={isEdgeDragging ? 1 : dimmed ? 0.15 : 1}
+                    onPointerDown={(e) => handleStartEdgeDrag(edge.id, e)}
+                    className={isEdgeDragging ? 'cursor-grabbing' : 'cursor-grab'}
                   >
                     <rect
                       x={(-pillWidth / 2).toFixed(1)}
@@ -811,10 +1272,10 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                       width={pillWidth}
                       height="17"
                       rx="4.5"
-                      fill={darkMode ? '#0f172a' : '#ffffff'}
+                      fill={isResponse ? (darkMode ? '#064e3b' : '#ecfdf5') : darkMode ? '#0f172a' : '#ffffff'}
                       fillOpacity={1}
                       stroke={strokeCol}
-                      strokeWidth={isActiveEdge ? '1.5' : '1'}
+                      strokeWidth={isActiveEdge || isEdgeDragging ? '1.7' : '1.1'}
                     />
                     <text
                       x="0"
@@ -822,8 +1283,9 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                       textAnchor="middle"
                       fontSize="8.5"
                       fontFamily="JetBrains Mono"
-                      fontWeight="700"
-                      fill={darkMode ? '#f1f5f9' : '#1e293b'}
+                      fontWeight="800"
+                      fill={isResponse ? (darkMode ? '#a7f3d0' : '#065f46') : darkMode ? '#f1f5f9' : '#1e293b'}
+                      style={{ pointerEvents: 'none' }}
                     >
                       {edge.label}
                     </text>
@@ -854,6 +1316,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                       labelColor={labelColor}
                       subLabelColor={subLabelColor}
                       isActiveOrInspected={isAct || isInspected}
+                      isErrorNode={failedDiagramNode === node.id}
                     />
                   </g>
                 );
@@ -1375,9 +1838,20 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                         </div>
                       </div>
                     </div>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
-                      ~{step.durationMs}ms
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`text-[9.5px] font-extrabold uppercase px-1.5 py-0.5 rounded border ${
+                          step.edgeKind === 'response'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-blue-50 border-blue-200 text-blue-700'
+                        }`}
+                      >
+                        {step.edgeKind === 'response' ? '← Về' : '→ Đi'}
+                      </span>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                        ~{step.durationMs}ms
+                      </span>
+                    </div>
                   </button>
                 );
               })}
@@ -1441,6 +1915,7 @@ interface BlueprintNodeShapeProps {
   labelColor: string;
   subLabelColor: string;
   isActiveOrInspected: boolean;
+  isErrorNode?: boolean;
 }
 
 const BlueprintNodeShape: React.FC<BlueprintNodeShapeProps> = ({
@@ -1452,21 +1927,39 @@ const BlueprintNodeShape: React.FC<BlueprintNodeShapeProps> = ({
   labelColor,
   subLabelColor,
   isActiveOrInspected,
+  isErrorNode = false,
 }) => {
   const center = NODE_CENTER_META[node.id];
 
   return (
     <>
-      {isActiveOrInspected && (
+      {(isActiveOrInspected || isErrorNode) && (
         <ellipse
           cx={center.dx}
           cy={center.dy + 6}
           rx={center.radius + 14}
           ry={Math.round(center.radius * 0.72)}
-          fill="rgba(37, 99, 235, 0.12)"
-          stroke="#2563eb"
+          fill={isErrorNode ? 'rgba(220, 38, 38, 0.16)' : 'rgba(37, 99, 235, 0.12)'}
+          stroke={isErrorNode ? '#dc2626' : '#2563eb'}
+          strokeWidth={isErrorNode ? 2 : 1.2}
           strokeDasharray="4 3"
         />
+      )}
+      {isErrorNode && (
+        <g transform={`translate(${center.dx}, -26)`}>
+          <rect x="-36" y="-9" width="72" height="16" rx="4" fill="#dc2626" />
+          <text
+            x="0"
+            y="2"
+            textAnchor="middle"
+            fontSize="8.5"
+            fontWeight="900"
+            fontFamily="JetBrains Mono"
+            fill="#ffffff"
+          >
+            ✖ LỖI LUỒNG
+          </text>
+        </g>
       )}
 
       {/* 1. FRONTEND LAPTOP */}

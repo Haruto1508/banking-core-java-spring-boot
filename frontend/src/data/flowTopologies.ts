@@ -18,6 +18,8 @@ export interface DiagramEdgeConfig {
   label?: string;
   kind: EdgeKind;
   dashed?: boolean;
+  /** Distinguish Outbound Request flow ("luồng đi") vs Return Response flow ("luồng về") */
+  direction?: 'outbound' | 'return';
   /** Perpendicular arc offset in SVG px so parallel forward/back lines don't overlap */
   curveOffset?: number;
 }
@@ -31,8 +33,19 @@ export interface FlowTopologySpec {
   responsePathOrder: DiagramNodeId[];
 }
 
-export const DIAGRAM_CANVAS_W = 1120;
-export const DIAGRAM_CANVAS_H = 510;
+export const DIAGRAM_CANVAS_W = 1560;
+export const DIAGRAM_CANVAS_H = 740;
+
+export type DiagramZoneId = 'frontend' | 'backend' | 'database' | 'infra';
+
+export interface ZoneBox {
+  zone: DiagramZoneId;
+  title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 export const NODE_CENTER_META: Record<DiagramNodeId, { dx: number; dy: number; radius: number }> = {
   frontend: { dx: 52, dy: 28, radius: 50 },
@@ -197,10 +210,399 @@ function dtoSubtitle(flow: BackendFlowOption): string {
   return flow.method === 'GET' ? 'Query DTO' : '@Valid JSON Request';
 }
 
+export function getNodeZone(nodeId: DiagramNodeId): DiagramZoneId {
+  if (nodeId === 'frontend') return 'frontend';
+  if (nodeId === 'postgres') return 'database';
+  if (nodeId === 'redis' || nodeId === 'kafka') return 'infra';
+  return 'backend';
+}
+
+function getNodeVisualVerticalBounds(nodeId: DiagramNodeId): { topOffset: number; bottomOffset: number } {
+  const bottomOffset =
+    nodeId === 'postgres' ? 126 : nodeId === 'service' ? 122 : nodeId === 'frontend' ? 106 : 98;
+  return { topOffset: -24, bottomOffset };
+}
+
 /**
- * Builds a distinct architecture diagram tailored specifically to each flow / business model.
+ * Dynamically computes architectural zone boundary boxes around current node positions
+ * so dragging any node updates its parent boundary box cleanly in real time.
  */
-export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec {
+export function computeZoneBoxes(
+  nodes: DiagramNodeConfig[],
+  getPos: (nodeId: DiagramNodeId) => { x: number; y: number }
+): ZoneBox[] {
+  const buckets: Record<DiagramZoneId, DiagramNodeConfig[]> = {
+    frontend: [],
+    backend: [],
+    database: [],
+    infra: [],
+  };
+
+  for (const node of nodes) {
+    buckets[getNodeZone(node.id)].push(node);
+  }
+
+  const orderedZones: DiagramZoneId[] = ['frontend', 'backend', 'database', 'infra'];
+  const boxes: ZoneBox[] = [];
+
+  for (const zone of orderedZones) {
+    const group = buckets[zone];
+    if (group.length === 0) continue;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    for (const node of group) {
+      const pos = getPos(node.id);
+      const center = NODE_CENTER_META[node.id];
+      const cx = pos.x + center.dx;
+      const { topOffset, bottomOffset } = getNodeVisualVerticalBounds(node.id);
+      minX = Math.min(minX, cx - 78);
+      maxX = Math.max(maxX, cx + 78);
+      minY = Math.min(minY, pos.y + topOffset);
+      maxY = Math.max(maxY, pos.y + bottomOffset);
+    }
+
+    const padX = 20;
+    const padTop = 36;
+    const padBottom = 16;
+
+    let x = minX - padX;
+    let w = maxX - minX + padX * 2;
+
+    let title = 'FRONTEND • :5173';
+    if (zone === 'backend') title = 'BACKEND CORE & GATEWAY';
+    else if (zone === 'database') title = 'DATABASE • PostgreSQL :5433';
+    else if (zone === 'infra') {
+      const hasRedis = group.some((n) => n.id === 'redis');
+      const hasKafka = group.some((n) => n.id === 'kafka');
+      if (hasRedis && hasKafka) title = 'CACHE & EVENT BUS • Redis / Kafka';
+      else if (hasRedis) title = 'CACHE • Redis :6379';
+      else title = 'EVENT BUS • Kafka :9092';
+    }
+
+    const minWidth = zone === 'backend' ? 245 : zone === 'infra' && group.length === 1 ? 210 : 196;
+    if (w < minWidth) {
+      x -= (minWidth - w) / 2;
+      w = minWidth;
+    }
+
+    const y = minY - padTop;
+    const h = maxY - minY + padTop + padBottom;
+
+    boxes.push({
+      zone,
+      title,
+      x: Math.round(x),
+      y: Math.round(y),
+      w: Math.round(w),
+      h: Math.round(h),
+    });
+  }
+
+  return boxes;
+}
+
+function getOutboundStepLabel(edge: DiagramEdgeConfig): string | undefined {
+  if (edge.label) {
+    return edge.label.startsWith('⇄') ? edge.label.replace(/^⇄\s*/, '→ ') : edge.label;
+  }
+  const key = `${edge.from}->${edge.to}`;
+  switch (key) {
+    case 'gateway->security':
+      return '→ Auth';
+    case 'security->dto':
+      return '→ Bind';
+    case 'dto->controller':
+      return '→ @Valid';
+    case 'security->controller':
+      return '→ Principal';
+    case 'controller->service':
+      return '→ Gọi Svc';
+    case 'service->intermodule':
+      return '→ Module API';
+    case 'intermodule->repository':
+    case 'service->repository':
+      return '→ JPA';
+    case 'repository->postgres':
+      return '→ SQL';
+    default:
+      return edge.label;
+  }
+}
+
+function getReturnStepLabel(edge: DiagramEdgeConfig, finalResLabel?: string): string {
+  const key = `${edge.from}->${edge.to}`;
+  switch (key) {
+    case 'frontend->gateway':
+      return finalResLabel || '← Về: 200 JSON';
+    case 'gateway->security':
+      return '← Gateway Res';
+    case 'security->controller':
+      return '← Res Filter';
+    case 'security->redis':
+      return '← Quota OK';
+    case 'controller->service':
+      return '← DTO Result';
+    case 'service->intermodule':
+      return '← API Result';
+    case 'intermodule->repository':
+    case 'service->repository':
+      return '← Entity';
+    case 'repository->postgres':
+      return edge.label?.includes('INSERT') || edge.label?.includes('Commit')
+        ? '← Committed'
+        : '← DB Rows';
+    default:
+      return '← Về';
+  }
+}
+
+/**
+ * Expands synchronous Backend & Data calls into explicit bidirectional Go ("→ Đi") and Return ("← Về") lanes.
+ */
+function synthesizeBidirectionalEdges(
+  rawEdges: DiagramEdgeConfig[],
+  nodeMap: Map<DiagramNodeId, DiagramNodeConfig>
+): DiagramEdgeConfig[] {
+  const finalResEdge = rawEdges.find((e) => e.id === 'e-res');
+  const finalResLabel = finalResEdge?.label;
+  const hasGateway = nodeMap.has('gateway');
+  const hasController = nodeMap.has('controller');
+  const hasRepository = nodeMap.has('repository');
+
+  const result: DiagramEdgeConfig[] = [];
+  const seenPairs = new Set<string>();
+
+  const pushUnique = (edge: DiagramEdgeConfig) => {
+    const k = `${edge.from}->${edge.to}:${edge.direction ?? 'outbound'}`;
+    if (seenPairs.has(k)) return;
+    seenPairs.add(k);
+    result.push(edge);
+  };
+
+  for (const edge of rawEdges) {
+    if (!nodeMap.has(edge.from) || !nodeMap.has(edge.to)) continue;
+
+    // Replace direct DB->Service/Controller shortcut with step-by-step Repository->... return chain when repository exists
+    if (edge.id === 'e-ret-db' && hasRepository) {
+      continue;
+    }
+
+    // Replace Controller->Frontend jump with step-by-step return chain when Gateway exists
+    if (edge.id === 'e-res' && edge.from !== 'gateway' && hasGateway) {
+      continue;
+    }
+
+    // Async Kafka event edges remain crisp 1-way async dashed purple lines
+    if (edge.from === 'kafka' || edge.to === 'kafka') {
+      pushUnique({ ...edge, direction: edge.direction ?? 'outbound', dashed: edge.dashed ?? true });
+      continue;
+    }
+
+    // Request DTO validation edges flow forward; Controller returns response straight back to Security Filter
+    if (edge.from === 'dto' || edge.to === 'dto') {
+      pushUnique({
+        ...edge,
+        label: getOutboundStepLabel(edge),
+        direction: 'outbound',
+        curveOffset: edge.curveOffset ?? 0,
+      });
+      continue;
+    }
+
+    // Paired Bidirectional Synchronous Channel (Top/Right lane Outbound, Bottom/Left lane Return)
+    const pairCurve = -44;
+    pushUnique({
+      ...edge,
+      label: getOutboundStepLabel(edge),
+      direction: 'outbound',
+      curveOffset: pairCurve,
+    });
+
+    const isGatewayReturn = edge.from === 'frontend' && edge.to === 'gateway';
+    pushUnique({
+      id: isGatewayReturn ? 'e-res' : `${edge.id}-ret`,
+      from: edge.to,
+      to: edge.from,
+      label: getReturnStepLabel(edge, finalResLabel),
+      kind: 'response',
+      direction: 'return',
+      dashed: true,
+      curveOffset: pairCurve,
+    });
+  }
+
+  // Controller -> Security Filter return link when DTO sat between Security and Controller
+  if (hasController && nodeMap.has('security')) {
+    const hasReturnToSec = result.some((e) => e.from === 'controller' && e.to === 'security');
+    if (!hasReturnToSec) {
+      pushUnique({
+        id: 'e-ctrl-sec-ret',
+        from: 'controller',
+        to: 'security',
+        label: '← Res Filter',
+        kind: 'response',
+        direction: 'return',
+        dashed: true,
+        curveOffset: 0,
+      });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Deterministic tiered architecture auto-layout algorithm:
+ * - Groups nodes cleanly into Frontend | Backend | Database | Cache & Event Bus zones.
+ * - Collapses empty Backend sub-columns while maintaining clean horizontal & vertical gutters.
+ * - Aligns outbound flow tracks cleanly and prevents node/label/edge collisions.
+ * - Synthesizes explicit bidirectional Go & Return links across all processing stages.
+ */
+function applyAutoArchitectureLayout(spec: FlowTopologySpec): FlowTopologySpec {
+  const present = new Set<DiagramNodeId>(spec.nodes.map((n) => n.id));
+  const hasFrontend = present.has('frontend');
+  const hasGateway = present.has('gateway');
+  const hasSecurity = present.has('security');
+  const hasDto = present.has('dto');
+  const hasController = present.has('controller');
+  const hasService = present.has('service');
+  const hasIntermodule = present.has('intermodule');
+  const hasRepository = present.has('repository');
+  const hasPostgres = present.has('postgres');
+  const hasRedis = present.has('redis');
+  const hasKafka = present.has('kafka');
+
+  const ZONE_GUTTER = 252;
+  const INNER_COL_STEP = 196;
+  const ROW_0 = 0;
+  const ROW_1 = 182;
+  const ROW_INFRA = 416;
+
+  const colX: Partial<Record<'frontend' | 'edge' | 'ctrl' | 'service' | 'intermodule' | 'repo' | 'postgres', number>> = {};
+  let cursorX = 0;
+
+  if (hasFrontend) {
+    colX.frontend = cursorX;
+    cursorX += ZONE_GUTTER;
+  }
+
+  let backendStarted = false;
+  const pushBackendCol = (key: 'edge' | 'ctrl' | 'service' | 'intermodule' | 'repo') => {
+    if (backendStarted) {
+      cursorX += INNER_COL_STEP;
+    }
+    colX[key] = cursorX;
+    backendStarted = true;
+  };
+
+  if (hasGateway || hasSecurity) pushBackendCol('edge');
+  if (hasController || hasDto) pushBackendCol('ctrl');
+  if (hasService) pushBackendCol('service');
+  if (hasIntermodule) pushBackendCol('intermodule');
+  if (hasRepository) pushBackendCol('repo');
+
+  if (hasPostgres) {
+    if (backendStarted || hasFrontend) {
+      cursorX += ZONE_GUTTER;
+    }
+    colX.postgres = cursorX;
+  }
+
+  const rawPos: Partial<Record<DiagramNodeId, { x: number; y: number }>> = {};
+
+  if (hasFrontend && colX.frontend !== undefined) {
+    rawPos.frontend = { x: colX.frontend, y: ROW_0 };
+  }
+  if (hasGateway && colX.edge !== undefined) {
+    rawPos.gateway = { x: colX.edge, y: ROW_0 };
+  }
+  if (hasSecurity && colX.edge !== undefined) {
+    rawPos.security = { x: colX.edge, y: hasGateway ? ROW_1 : ROW_0 };
+  }
+  if (hasController && colX.ctrl !== undefined) {
+    rawPos.controller = { x: colX.ctrl, y: ROW_0 };
+  }
+  if (hasDto && colX.ctrl !== undefined) {
+    rawPos.dto = { x: colX.ctrl, y: hasController ? ROW_1 : ROW_0 };
+  }
+  if (hasService && colX.service !== undefined) {
+    rawPos.service = { x: colX.service, y: hasIntermodule ? ROW_1 : ROW_0 };
+  }
+  if (hasIntermodule && colX.intermodule !== undefined) {
+    rawPos.intermodule = { x: colX.intermodule, y: ROW_1 };
+  }
+  if (hasRepository && colX.repo !== undefined) {
+    rawPos.repository = { x: colX.repo, y: hasIntermodule ? ROW_1 : ROW_0 };
+  }
+  if (hasPostgres && colX.postgres !== undefined) {
+    rawPos.postgres = { x: colX.postgres, y: ROW_0 };
+  }
+  if (hasRedis) {
+    rawPos.redis = {
+      x: colX.edge ?? colX.ctrl ?? 0,
+      y: ROW_INFRA,
+    };
+  }
+  if (hasKafka) {
+    const isConsumerToDb = spec.edges.some((e) => e.from === 'kafka' && e.to === 'postgres');
+    rawPos.kafka = {
+      x: isConsumerToDb ? (colX.postgres ?? colX.repo ?? 0) : (colX.service ?? colX.ctrl ?? 0),
+      y: ROW_INFRA,
+    };
+  }
+
+  // Compute bounding box of zone frames so the whole diagram centers cleanly inside viewBox
+  const rawBoxes = computeZoneBoxes(spec.nodes, (id) => rawPos[id] ?? { x: 0, y: 0 });
+  let minBx = Infinity;
+  let minBy = Infinity;
+  let maxBx = -Infinity;
+  let maxBy = -Infinity;
+  for (const box of rawBoxes) {
+    minBx = Math.min(minBx, box.x);
+    minBy = Math.min(minBy, box.y);
+    maxBx = Math.max(maxBx, box.x + box.w);
+    maxBy = Math.max(maxBy, box.y + box.h);
+  }
+
+  const totalW = Number.isFinite(minBx) ? maxBx - minBx : 600;
+  const totalH = Number.isFinite(minBy) ? maxBy - minBy : 200;
+
+  const minTopSky = 64;
+  const offsetX = Math.round((DIAGRAM_CANVAS_W - totalW) / 2 - minBx);
+  const centeredOffsetY = Math.round((DIAGRAM_CANVAS_H - totalH) / 2 - minBy);
+  const offsetY = Math.max(Math.round(minTopSky - minBy), centeredOffsetY);
+
+  const laidOutNodes: DiagramNodeConfig[] = spec.nodes.map((node) => {
+    const p = rawPos[node.id] ?? { x: node.x, y: node.y };
+    return {
+      ...node,
+      x: p.x + offsetX,
+      y: p.y + offsetY,
+    };
+  });
+
+  const nodeMap = new Map(laidOutNodes.map((n) => [n.id, n]));
+  const laidOutEdges = synthesizeBidirectionalEdges(spec.edges, nodeMap);
+  const fullReturnOrder: DiagramNodeId[] = (
+    ['postgres', 'repository', 'intermodule', 'service', 'controller', 'security', 'gateway', 'frontend'] as DiagramNodeId[]
+  ).filter((id) => present.has(id));
+
+  return {
+    ...spec,
+    nodes: laidOutNodes,
+    edges: laidOutEdges,
+    responsePathOrder: fullReturnOrder.length >= 2 ? fullReturnOrder : spec.responsePathOrder,
+  };
+}
+
+/**
+ * Builds a distinct raw architecture topology tailored specifically to each flow / business model.
+ */
+function buildRawTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec {
   const ctrlShort = flow.nodeMeta.controllerFile.replace('.java', '');
   const svcShort = flow.nodeMeta.serviceFile.replace('.java', '');
   const repoShort = flow.nodeMeta.repositoryFile.replace('.java', '');
@@ -210,14 +612,14 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'gateway-health') {
     return {
       modelTag: 'REACTIVE EDGE GATEWAY ONLY',
-      layoutTitle: 'Sơ đồ WebFlux Edge Gateway (:8081) phản hồi trực tiếp (Không qua Core Backend)',
+      layoutTitle: 'Luồng đi (trên) & Luồng về (dưới) trực tiếp tại Edge Gateway (:8081)',
       nodes: [
         { id: 'frontend', title: 'Frontend Client', subtitle: 'React :5173', x: 185, y: 185 },
         { id: 'gateway', title: 'GatewayHealthController', subtitle: 'WebFlux Mono (:8081)', x: 645, y: 185 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'GET /gateway/health', kind: 'http', curveOffset: -35 },
-        { id: 'e-res', from: 'gateway', to: 'frontend', label: '200 Mono UP', kind: 'response', dashed: true, curveOffset: -45 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: GET /gateway/health', kind: 'http', direction: 'outbound', curveOffset: -55 },
+        { id: 'e-res', from: 'gateway', to: 'frontend', label: '← Về: 200 Mono UP', kind: 'response', direction: 'return', dashed: true, curveOffset: -55 },
       ],
       responsePathOrder: ['gateway', 'frontend'],
     };
@@ -227,18 +629,18 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'health-check') {
     return {
       modelTag: 'FAST-PATH HEALTH PING',
-      layoutTitle: 'Sơ đồ tuyến tính tối giản (Không qua DB/Service)',
+      layoutTitle: 'Sơ đồ tuyến tính tối giản: Luồng đi qua Gateway/Security & Luồng về 200 OK',
       nodes: [
-        { id: 'frontend', title: 'Frontend Client', subtitle: 'React :5173', x: 75, y: 195 },
-        { id: 'gateway', title: 'API Gateway', subtitle: 'CorrelationIdFilter :8081', x: 325, y: 155 },
-        { id: 'security', title: 'SecurityConfig', subtitle: 'permitAll() Public', x: 575, y: 155 },
-        { id: 'controller', title: ctrlShort, subtitle: '@GetMapping /health', x: 830, y: 195 },
+        { id: 'frontend', title: 'Frontend Client', subtitle: 'React :5173', x: 75, y: 205 },
+        { id: 'gateway', title: 'API Gateway', subtitle: 'CorrelationIdFilter :8081', x: 325, y: 185 },
+        { id: 'security', title: 'SecurityConfig', subtitle: 'permitAll() Public', x: 575, y: 185 },
+        { id: 'controller', title: ctrlShort, subtitle: '@GetMapping /health', x: 830, y: 205 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'GET /health', kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', label: 'X-Correlation-Id', kind: 'internal' },
-        { id: 'e-sc', from: 'security', to: 'controller', label: 'permitAll', kind: 'internal' },
-        { id: 'e-res', from: 'controller', to: 'frontend', label: '200 OK UP', kind: 'response', dashed: true, curveOffset: 75 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: GET /health', kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', label: '→ X-Correlation-Id', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sc', from: 'security', to: 'controller', label: '→ permitAll', kind: 'internal', direction: 'outbound' },
+        { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: 200 OK UP', kind: 'response', direction: 'return', dashed: true, curveOffset: 115 },
       ],
       responsePathOrder: ['controller', 'security', 'gateway', 'frontend'],
     };
@@ -248,26 +650,27 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'gateway-tracing') {
     return {
       modelTag: 'GATEWAY + REDIS RATE-LIMIT',
-      layoutTitle: 'Sơ đồ rẽ nhánh Gateway → Redis Bucket (:6379) & Auth Core',
+      layoutTitle: 'Luồng đi qua Gateway → Redis Bucket (:6379) & Auth Core → Luồng về UserProfile',
       nodes: [
-        { id: 'frontend', title: 'Frontend Client', subtitle: 'Bearer JWT Header', x: 45, y: 185 },
-        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Latency & CorrelationId', x: 235, y: 155 },
-        { id: 'security', title: 'RateLimit + JwtFilter', subtitle: 'HMAC-SHA256 Check', x: 440, y: 80 },
-        { id: 'redis', title: 'Redis Cache :6379', subtitle: 'INCR rate_limit:<ip>', x: 440, y: 315 },
-        { id: 'controller', title: ctrlShort, subtitle: '/auth/me Endpoint', x: 660, y: 75 },
-        { id: 'service', title: svcShort, subtitle: 'getCurrentUserProfile()', x: 865, y: 135 },
-        { id: 'repository', title: repoShort, subtitle: 'findById(userId)', x: 865, y: 285 },
-        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: dbShort, x: 660, y: 325 },
+        { id: 'frontend', title: 'Frontend Client', subtitle: 'Bearer JWT Header', x: 45, y: 195 },
+        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Latency & CorrelationId', x: 235, y: 165 },
+        { id: 'security', title: 'RateLimit + JwtFilter', subtitle: 'HMAC-SHA256 Check', x: 440, y: 90 },
+        { id: 'redis', title: 'Redis Cache :6379', subtitle: 'INCR rate_limit:<ip>', x: 440, y: 325 },
+        { id: 'controller', title: ctrlShort, subtitle: '/auth/me Endpoint', x: 660, y: 85 },
+        { id: 'service', title: svcShort, subtitle: 'getCurrentUserProfile()', x: 865, y: 145 },
+        { id: 'repository', title: repoShort, subtitle: 'findById(userId)', x: 865, y: 295 },
+        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: dbShort, x: 660, y: 335 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'GET /auth/me', kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', label: 'Forward Header', kind: 'internal' },
-        { id: 'e-sr', from: 'security', to: 'redis', label: 'INCR / EXPIRE', kind: 'async', curveOffset: -12 },
-        { id: 'e-sc', from: 'security', to: 'controller', label: 'Authenticated', kind: 'internal' },
-        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal' },
-        { id: 'e-srepo', from: 'service', to: 'repository', kind: 'internal' },
-        { id: 'e-rp', from: 'repository', to: 'postgres', label: 'SELECT users', kind: 'sql' },
-        { id: 'e-res', from: 'controller', to: 'frontend', label: '200 UserProfile', kind: 'response', dashed: true, curveOffset: -36 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: GET /auth/me', kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', label: '→ Forward Header', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sr', from: 'security', to: 'redis', label: '⇄ INCR / Quota', kind: 'async', direction: 'outbound', curveOffset: -14 },
+        { id: 'e-sc', from: 'security', to: 'controller', label: '→ Authenticated', kind: 'internal', direction: 'outbound' },
+        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal', direction: 'outbound' },
+        { id: 'e-srepo', from: 'service', to: 'repository', kind: 'internal', direction: 'outbound' },
+        { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ SELECT users', kind: 'sql', direction: 'outbound' },
+        { id: 'e-ret-db', from: 'postgres', to: 'controller', label: '← DB Entity', kind: 'response', direction: 'return', dashed: true, curveOffset: -36 },
+        { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: 200 UserProfile', kind: 'response', direction: 'return', dashed: true, curveOffset: 130 },
       ],
       responsePathOrder: ['controller', 'gateway', 'frontend'],
     };
@@ -277,30 +680,31 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'auth-login') {
     return {
       modelTag: 'AUTH SECURITY + REDIS + AUDIT',
-      layoutTitle: 'Sơ đồ bảo mật đăng nhập: Brute-Force Guard → BCrypt → Token & Audit',
+      layoutTitle: 'Luồng đi (Brute-Force Guard → BCrypt → DB) & Luồng về (JWT Tokens)',
       nodes: [
         { id: 'frontend', title: 'Frontend Login UI', subtitle: 'POST /auth/login', x: 35, y: 215 },
-        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'CorrelationIdFilter', x: 210, y: 160 },
-        { id: 'security', title: 'RateLimitingFilter', subtitle: 'Anti Brute-Force', x: 390, y: 70 },
-        { id: 'redis', title: 'Redis :6379', subtitle: 'rate_limit:login:<ip>', x: 300, y: 335 },
-        { id: 'dto', title: 'LoginRequest DTO', subtitle: '@Valid @NotBlank', x: 580, y: 55 },
-        { id: 'controller', title: ctrlShort, subtitle: '@PostMapping /login', x: 765, y: 55 },
-        { id: 'service', title: svcShort, subtitle: 'BCrypt & Lockout Check', x: 765, y: 205 },
-        { id: 'intermodule', title: 'JwtToken + AuditApi', subtitle: 'Sign JWT + USER_LOGIN', x: 550, y: 230 },
-        { id: 'repository', title: 'RefreshTokenRepo', subtitle: 'Save Token & AuditLog', x: 765, y: 345 },
-        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'users, refresh_tokens', x: 960, y: 280 },
+        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'CorrelationIdFilter', x: 210, y: 165 },
+        { id: 'security', title: 'RateLimitingFilter', subtitle: 'Anti Brute-Force', x: 390, y: 80 },
+        { id: 'redis', title: 'Redis :6379', subtitle: 'rate_limit:login:<ip>', x: 300, y: 340 },
+        { id: 'dto', title: 'LoginRequest DTO', subtitle: '@Valid @NotBlank', x: 580, y: 70 },
+        { id: 'controller', title: ctrlShort, subtitle: '@PostMapping /login', x: 765, y: 70 },
+        { id: 'service', title: svcShort, subtitle: 'BCrypt & Lockout Check', x: 765, y: 215 },
+        { id: 'intermodule', title: 'JwtToken + AuditApi', subtitle: 'Sign JWT + USER_LOGIN', x: 550, y: 235 },
+        { id: 'repository', title: 'RefreshTokenRepo', subtitle: 'Save Token & AuditLog', x: 765, y: 350 },
+        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'users, refresh_tokens', x: 960, y: 285 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'POST JSON', kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
-        { id: 'e-sr', from: 'security', to: 'redis', label: 'GET rate_limit', kind: 'async' },
-        { id: 'e-sd', from: 'security', to: 'dto', label: 'Bind Body', kind: 'internal' },
-        { id: 'e-dc', from: 'dto', to: 'controller', label: '@Valid OK', kind: 'internal' },
-        { id: 'e-cs', from: 'controller', to: 'service', label: 'login()', kind: 'internal' },
-        { id: 'e-sm', from: 'service', to: 'intermodule', label: 'Issue JWT', kind: 'internal' },
-        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal' },
-        { id: 'e-rp', from: 'repository', to: 'postgres', label: 'INSERT tokens/audit', kind: 'sql' },
-        { id: 'e-res', from: 'controller', to: 'frontend', label: 'Access + Refresh JWT', kind: 'response', dashed: true, curveOffset: -30 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: POST JSON', kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sr', from: 'security', to: 'redis', label: '⇄ Check Limit', kind: 'async', direction: 'outbound' },
+        { id: 'e-sd', from: 'security', to: 'dto', label: '→ Bind Body', kind: 'internal', direction: 'outbound' },
+        { id: 'e-dc', from: 'dto', to: 'controller', label: '→ @Valid OK', kind: 'internal', direction: 'outbound' },
+        { id: 'e-cs', from: 'controller', to: 'service', label: '→ login()', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sm', from: 'service', to: 'intermodule', label: '→ Issue JWT', kind: 'internal', direction: 'outbound' },
+        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal', direction: 'outbound' },
+        { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ INSERT tokens', kind: 'sql', direction: 'outbound' },
+        { id: 'e-ret-db', from: 'postgres', to: 'controller', label: '← User + Tokens', kind: 'response', direction: 'return', dashed: true, curveOffset: 95 },
+        { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: Access + Refresh JWT', kind: 'response', direction: 'return', dashed: true, curveOffset: 135 },
       ],
       responsePathOrder: ['controller', 'gateway', 'frontend'],
     };
@@ -310,32 +714,33 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'txn-transfer') {
     return {
       modelTag: 'ACID CORE + LOCK + LEDGER + KAFKA',
-      layoutTitle: 'Kiến trúc lõi chuyển khoản: Redis RateLimit → DTO Idempotency → Pessimistic Lock → Ledger → Kafka',
+      layoutTitle: 'Luồng đi (Redis → DTO → Lock → Ledger → DB → Kafka) & Luồng về (201 TXN-*)',
       nodes: [
-        { id: 'frontend', title: 'Frontend Client', subtitle: '+ Idempotency-Key', x: 35, y: 210 },
-        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Route & CorrelationId', x: 210, y: 155 },
-        { id: 'security', title: 'Security & JWT', subtitle: 'User Auth + Limit', x: 390, y: 65 },
-        { id: 'redis', title: 'Redis :6379', subtitle: 'RateLimit Counter', x: 225, y: 335 },
-        { id: 'dto', title: 'TransferRequest DTO', subtitle: '@Valid Amount > 0', x: 575, y: 50 },
-        { id: 'controller', title: ctrlShort, subtitle: '@PostMapping /transfer', x: 765, y: 50 },
-        { id: 'service', title: svcShort, subtitle: 'Idempotency REQUIRES_NEW', x: 580, y: 210 },
-        { id: 'intermodule', title: 'Account + LedgerApi', subtitle: 'UUID Lock Order + 2-Entry', x: 775, y: 210 },
-        { id: 'repository', title: 'JPA Repositories', subtitle: 'SELECT ... FOR UPDATE', x: 960, y: 120 },
-        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'accounts, txn, ledger', x: 960, y: 325 },
-        { id: 'kafka', title: 'Kafka Bus :9092', subtitle: 'tx.events + Notification', x: 455, y: 350 },
+        { id: 'frontend', title: 'Frontend Client', subtitle: '+ Idempotency-Key', x: 35, y: 215 },
+        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Route & CorrelationId', x: 210, y: 165 },
+        { id: 'security', title: 'Security & JWT', subtitle: 'User Auth + Limit', x: 390, y: 80 },
+        { id: 'redis', title: 'Redis :6379', subtitle: 'RateLimit Counter', x: 225, y: 340 },
+        { id: 'dto', title: 'TransferRequest DTO', subtitle: '@Valid Amount > 0', x: 575, y: 70 },
+        { id: 'controller', title: ctrlShort, subtitle: '@PostMapping /transfer', x: 765, y: 70 },
+        { id: 'service', title: svcShort, subtitle: 'Idempotency REQUIRES_NEW', x: 580, y: 220 },
+        { id: 'intermodule', title: 'Account + LedgerApi', subtitle: 'UUID Lock Order + 2-Entry', x: 775, y: 220 },
+        { id: 'repository', title: 'JPA Repositories', subtitle: 'SELECT ... FOR UPDATE', x: 960, y: 130 },
+        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'accounts, txn, ledger', x: 960, y: 335 },
+        { id: 'kafka', title: 'Kafka Bus :9092', subtitle: 'tx.events + Notification', x: 455, y: 355 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'POST /transfer', kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
-        { id: 'e-sr', from: 'security', to: 'redis', label: 'INCR limit', kind: 'async' },
-        { id: 'e-sd', from: 'security', to: 'dto', kind: 'internal' },
-        { id: 'e-dc', from: 'dto', to: 'controller', label: '@Valid OK', kind: 'internal' },
-        { id: 'e-cs', from: 'controller', to: 'service', label: 'Idempotency', kind: 'internal' },
-        { id: 'e-sm', from: 'service', to: 'intermodule', label: 'Lock & Ledger', kind: 'internal' },
-        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal' },
-        { id: 'e-rp', from: 'repository', to: 'postgres', label: 'ACID Commit', kind: 'sql' },
-        { id: 'e-sk', from: 'service', to: 'kafka', label: 'Async Event', kind: 'async' },
-        { id: 'e-res', from: 'controller', to: 'frontend', label: '201 TXN-*', kind: 'response', dashed: true, curveOffset: -32 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: POST /transfer', kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sr', from: 'security', to: 'redis', label: '⇄ INCR limit', kind: 'async', direction: 'outbound' },
+        { id: 'e-sd', from: 'security', to: 'dto', kind: 'internal', direction: 'outbound' },
+        { id: 'e-dc', from: 'dto', to: 'controller', label: '→ @Valid OK', kind: 'internal', direction: 'outbound' },
+        { id: 'e-cs', from: 'controller', to: 'service', label: '→ Idempotency', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sm', from: 'service', to: 'intermodule', label: '→ Lock & Ledger', kind: 'internal', direction: 'outbound' },
+        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal', direction: 'outbound' },
+        { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ ACID Commit', kind: 'sql', direction: 'outbound' },
+        { id: 'e-sk', from: 'service', to: 'kafka', label: '→ Async Event', kind: 'async', direction: 'outbound' },
+        { id: 'e-ret-db', from: 'postgres', to: 'service', label: '← TX Committed', kind: 'response', direction: 'return', dashed: true, curveOffset: -72 },
+        { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: 201 TXN-*', kind: 'response', direction: 'return', dashed: true, curveOffset: 135 },
       ],
       responsePathOrder: ['controller', 'gateway', 'frontend'],
     };
@@ -409,23 +814,25 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
         { id: 'kafka', title: 'Kafka Bus :9092', subtitle: flow.nodeMeta.kafkaDetail?.slice(0, 26) || 'Notification Event', x: 420, y: 345 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: flow.method, kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
-        { id: 'e-sd', from: 'security', to: 'dto', kind: 'internal' },
-        { id: 'e-dc', from: 'dto', to: 'controller', kind: 'internal' },
-        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal' },
-        { id: 'e-sm', from: 'service', to: 'intermodule', kind: 'internal' },
-        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal' },
-        { id: 'e-rp', from: 'repository', to: 'postgres', label: 'Commit SQL', kind: 'sql' },
-        { id: 'e-sk', from: 'service', to: 'kafka', label: 'Async Alert', kind: 'async' },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: `→ Đi: ${flow.method}`, kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sd', from: 'security', to: 'dto', kind: 'internal', direction: 'outbound' },
+        { id: 'e-dc', from: 'dto', to: 'controller', label: '→ @Valid', kind: 'internal', direction: 'outbound' },
+        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sm', from: 'service', to: 'intermodule', kind: 'internal', direction: 'outbound' },
+        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal', direction: 'outbound' },
+        { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ Commit SQL', kind: 'sql', direction: 'outbound' },
+        { id: 'e-sk', from: 'service', to: 'kafka', label: '→ Async Alert', kind: 'async', direction: 'outbound' },
+        { id: 'e-ret-db', from: 'postgres', to: 'service', label: '← DB Result', kind: 'response', direction: 'return', dashed: true, curveOffset: -72 },
         {
           id: 'e-res',
           from: 'controller',
           to: 'frontend',
-          label: `${flow.simulatedResponse.status} JSON`,
+          label: `← Về: ${flow.simulatedResponse.status} JSON`,
           kind: 'response',
+          direction: 'return',
           dashed: true,
-          curveOffset: -30,
+          curveOffset: 135,
         },
       ],
       responsePathOrder: ['controller', 'gateway', 'frontend'],
@@ -436,26 +843,27 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'notif-me') {
     return {
       modelTag: 'KAFKA CONSUMER → POSTGRES READ',
-      layoutTitle: 'Sơ đồ 2 chiều: Kafka Listener ghi Notifications → Client truy vấn qua Gateway',
+      layoutTitle: 'Sơ đồ 2 chiều: Kafka Listener ghi DB → Luồng đi/Luồng về trả Alerts',
       nodes: [
-        { id: 'frontend', title: 'Frontend Inbox', subtitle: 'GET /notifications/me', x: 45, y: 185 },
-        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Route Notifications', x: 230, y: 140 },
-        { id: 'security', title: 'JWT Principal', subtitle: 'recipientUserId', x: 415, y: 80 },
-        { id: 'controller', title: ctrlShort, subtitle: '@GetMapping /me', x: 600, y: 80 },
-        { id: 'service', title: svcShort, subtitle: 'getMyNotifications()', x: 785, y: 80 },
-        { id: 'repository', title: repoShort, subtitle: 'OrderByCreatedAtDesc', x: 960, y: 150 },
-        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'notifications', x: 960, y: 325 },
-        { id: 'kafka', title: 'Kafka Listener :9092', subtitle: 'Consumer ghi DB Async', x: 690, y: 325 },
+        { id: 'frontend', title: 'Frontend Inbox', subtitle: 'GET /notifications/me', x: 45, y: 195 },
+        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Route Notifications', x: 230, y: 150 },
+        { id: 'security', title: 'JWT Principal', subtitle: 'recipientUserId', x: 415, y: 90 },
+        { id: 'controller', title: ctrlShort, subtitle: '@GetMapping /me', x: 600, y: 90 },
+        { id: 'service', title: svcShort, subtitle: 'getMyNotifications()', x: 785, y: 90 },
+        { id: 'repository', title: repoShort, subtitle: 'OrderByCreatedAtDesc', x: 960, y: 155 },
+        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'notifications', x: 960, y: 330 },
+        { id: 'kafka', title: 'Kafka Listener :9092', subtitle: 'Consumer ghi DB Async', x: 690, y: 330 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'GET /me', kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
-        { id: 'e-sc', from: 'security', to: 'controller', kind: 'internal' },
-        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal' },
-        { id: 'e-sr', from: 'service', to: 'repository', kind: 'internal' },
-        { id: 'e-rp', from: 'repository', to: 'postgres', label: 'SELECT LIMIT 20', kind: 'sql' },
-        { id: 'e-kp', from: 'kafka', to: 'postgres', label: 'Async INSERT', kind: 'async', dashed: true },
-        { id: 'e-res', from: 'controller', to: 'frontend', label: '200 Alerts', kind: 'response', dashed: true, curveOffset: -28 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: GET /me', kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sc', from: 'security', to: 'controller', kind: 'internal', direction: 'outbound' },
+        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sr', from: 'service', to: 'repository', kind: 'internal', direction: 'outbound' },
+        { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ SELECT LIMIT 20', kind: 'sql', direction: 'outbound' },
+        { id: 'e-kp', from: 'kafka', to: 'postgres', label: '→ Async INSERT', kind: 'async', direction: 'outbound', dashed: true },
+        { id: 'e-ret-db', from: 'postgres', to: 'service', label: '← Alert Rows', kind: 'response', direction: 'return', dashed: true, curveOffset: -42 },
+        { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: 200 Alerts', kind: 'response', direction: 'return', dashed: true, curveOffset: 130 },
       ],
       responsePathOrder: ['controller', 'gateway', 'frontend'],
     };
@@ -465,26 +873,27 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.id === 'reconcile-acc') {
     return {
       modelTag: 'RECONCILIATION AUDIT ENGINE',
-      layoutTitle: 'Sơ đồ đối soát Admin: Balance tài khoản vs SUM(CREDIT - DEBIT) trên Sổ cái kép',
+      layoutTitle: 'Sơ đồ đối soát: Luồng đi tính Balance vs Sổ cái kép → Luồng về Report',
       nodes: [
-        { id: 'frontend', title: 'Admin Console', subtitle: 'GET /reconciliation', x: 45, y: 195 },
-        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Admin Trace', x: 230, y: 145 },
-        { id: 'security', title: 'ROLE_ADMIN Check', subtitle: '@PreAuthorize ADMIN', x: 415, y: 75 },
-        { id: 'controller', title: ctrlShort, subtitle: '@GetMapping /{accId}', x: 600, y: 75 },
-        { id: 'service', title: svcShort, subtitle: 'Compare Discrepancy', x: 600, y: 245 },
-        { id: 'intermodule', title: 'AccountApi ⇄ Ledger', subtitle: 'calculateLedgerBalance()', x: 785, y: 155 },
-        { id: 'repository', title: repoShort, subtitle: 'SUM(CREDIT - DEBIT)', x: 960, y: 145 },
-        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'accounts, ledger_entries', x: 960, y: 325 },
+        { id: 'frontend', title: 'Admin Console', subtitle: 'GET /reconciliation', x: 45, y: 205 },
+        { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Admin Trace', x: 230, y: 155 },
+        { id: 'security', title: 'ROLE_ADMIN Check', subtitle: '@PreAuthorize ADMIN', x: 415, y: 85 },
+        { id: 'controller', title: ctrlShort, subtitle: '@GetMapping /{accId}', x: 600, y: 85 },
+        { id: 'service', title: svcShort, subtitle: 'Compare Discrepancy', x: 600, y: 250 },
+        { id: 'intermodule', title: 'AccountApi ⇄ Ledger', subtitle: 'calculateLedgerBalance()', x: 785, y: 165 },
+        { id: 'repository', title: repoShort, subtitle: 'SUM(CREDIT - DEBIT)', x: 960, y: 155 },
+        { id: 'postgres', title: 'PostgreSQL :5433', subtitle: 'accounts, ledger_entries', x: 960, y: 330 },
       ],
       edges: [
-        { id: 'e-fg', from: 'frontend', to: 'gateway', label: 'GET /reconcile', kind: 'http' },
-        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
-        { id: 'e-sc', from: 'security', to: 'controller', kind: 'internal' },
-        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal' },
-        { id: 'e-sm', from: 'service', to: 'intermodule', kind: 'internal' },
-        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal' },
-        { id: 'e-rp', from: 'repository', to: 'postgres', label: 'Aggregate SUM SQL', kind: 'sql' },
-        { id: 'e-res', from: 'controller', to: 'frontend', label: 'Balanced Report', kind: 'response', dashed: true, curveOffset: -28 },
+        { id: 'e-fg', from: 'frontend', to: 'gateway', label: '→ Đi: GET /reconcile', kind: 'http', direction: 'outbound' },
+        { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sc', from: 'security', to: 'controller', kind: 'internal', direction: 'outbound' },
+        { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal', direction: 'outbound' },
+        { id: 'e-sm', from: 'service', to: 'intermodule', kind: 'internal', direction: 'outbound' },
+        { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal', direction: 'outbound' },
+        { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ Aggregate SUM', kind: 'sql', direction: 'outbound' },
+        { id: 'e-ret-db', from: 'postgres', to: 'service', label: '← Balance vs SUM', kind: 'response', direction: 'return', dashed: true, curveOffset: -65 },
+        { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: Balanced Report', kind: 'response', direction: 'return', dashed: true, curveOffset: 130 },
       ],
       responsePathOrder: ['controller', 'gateway', 'frontend'],
     };
@@ -494,38 +903,39 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   if (flow.nodeMeta.intermoduleFile) {
     const hasDto = flow.method !== 'GET';
     const nodes: DiagramNodeConfig[] = [
-      { id: 'frontend', title: 'Frontend Client', subtitle: `${flow.method} Request`, x: 40, y: 205 },
-      { id: 'gateway', title: 'API Gateway :8081', subtitle: 'CorrelationIdFilter', x: 220, y: 155 },
-      { id: 'security', title: 'JWT & RBAC Check', subtitle: flow.requiredRole, x: 400, y: 70 },
+      { id: 'frontend', title: 'Frontend Client', subtitle: `${flow.method} Request`, x: 40, y: 210 },
+      { id: 'gateway', title: 'API Gateway :8081', subtitle: 'CorrelationIdFilter', x: 220, y: 160 },
+      { id: 'security', title: 'JWT & RBAC Check', subtitle: flow.requiredRole, x: 400, y: 80 },
       ...(hasDto
-        ? [{ id: 'dto' as const, title: 'Request DTO', subtitle: dtoSubtitle(flow), x: 585, y: 55 }]
+        ? [{ id: 'dto' as const, title: 'Request DTO', subtitle: dtoSubtitle(flow), x: 585, y: 70 }]
         : []),
-      { id: 'controller', title: ctrlShort, subtitle: flow.nodeMeta.controllerDetail.slice(0, 26), x: hasDto ? 770 : 600, y: 65 },
-      { id: 'service', title: svcShort, subtitle: flow.nodeMeta.serviceDetail.slice(0, 26), x: 585, y: 220 },
-      { id: 'intermodule', title: flow.nodeMeta.intermoduleFile.slice(0, 24), subtitle: (flow.nodeMeta.intermoduleDetail || '').slice(0, 26), x: 775, y: 220 },
-      { id: 'repository', title: repoShort, subtitle: flow.nodeMeta.repositoryDetail.slice(0, 26), x: 960, y: 145 },
-      { id: 'postgres', title: 'PostgreSQL :5433', subtitle: dbShort, x: 960, y: 325 },
+      { id: 'controller', title: ctrlShort, subtitle: flow.nodeMeta.controllerDetail.slice(0, 26), x: hasDto ? 770 : 600, y: 75 },
+      { id: 'service', title: svcShort, subtitle: flow.nodeMeta.serviceDetail.slice(0, 26), x: 585, y: 225 },
+      { id: 'intermodule', title: flow.nodeMeta.intermoduleFile.slice(0, 24), subtitle: (flow.nodeMeta.intermoduleDetail || '').slice(0, 26), x: 775, y: 225 },
+      { id: 'repository', title: repoShort, subtitle: flow.nodeMeta.repositoryDetail.slice(0, 26), x: 960, y: 150 },
+      { id: 'postgres', title: 'PostgreSQL :5433', subtitle: dbShort, x: 960, y: 330 },
     ];
 
     const edges: DiagramEdgeConfig[] = [
-      { id: 'e-fg', from: 'frontend', to: 'gateway', label: flow.method, kind: 'http' },
-      { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
+      { id: 'e-fg', from: 'frontend', to: 'gateway', label: `→ Đi: ${flow.method}`, kind: 'http', direction: 'outbound' },
+      { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
       ...(hasDto
         ? [
-            { id: 'e-sd', from: 'security' as const, to: 'dto' as const, kind: 'internal' as const },
-            { id: 'e-dc', from: 'dto' as const, to: 'controller' as const, label: '@Valid', kind: 'internal' as const },
+            { id: 'e-sd', from: 'security' as const, to: 'dto' as const, kind: 'internal' as const, direction: 'outbound' as const },
+            { id: 'e-dc', from: 'dto' as const, to: 'controller' as const, label: '→ @Valid', kind: 'internal' as const, direction: 'outbound' as const },
           ]
-        : [{ id: 'e-sc', from: 'security' as const, to: 'controller' as const, kind: 'internal' as const }]),
-      { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal' },
-      { id: 'e-sm', from: 'service', to: 'intermodule', label: 'Cross-Module', kind: 'internal' },
-      { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal' },
-      { id: 'e-rp', from: 'repository', to: 'postgres', label: flow.method === 'GET' ? 'SQL SELECT' : 'SQL TX Commit', kind: 'sql' },
-      { id: 'e-res', from: 'controller', to: 'frontend', label: `${flow.simulatedResponse.status} JSON`, kind: 'response', dashed: true, curveOffset: -28 },
+        : [{ id: 'e-sc', from: 'security' as const, to: 'controller' as const, kind: 'internal' as const, direction: 'outbound' as const }]),
+      { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal', direction: 'outbound' },
+      { id: 'e-sm', from: 'service', to: 'intermodule', label: '→ Cross-Module', kind: 'internal', direction: 'outbound' },
+      { id: 'e-mr', from: 'intermodule', to: 'repository', kind: 'internal', direction: 'outbound' },
+      { id: 'e-rp', from: 'repository', to: 'postgres', label: flow.method === 'GET' ? '→ SQL SELECT' : '→ SQL TX Commit', kind: 'sql', direction: 'outbound' },
+      { id: 'e-ret-db', from: 'postgres', to: 'service', label: '← DB Entity', kind: 'response', direction: 'return', dashed: true, curveOffset: -72 },
+      { id: 'e-res', from: 'controller', to: 'frontend', label: `← Về: ${flow.simulatedResponse.status} JSON`, kind: 'response', direction: 'return', dashed: true, curveOffset: 130 },
     ];
 
     return {
       modelTag: `${flow.method} CROSS-MODULE FLOW`,
-      layoutTitle: `Luồng xử lý ${flow.name} qua Controller → Service → Cross-Module → PostgreSQL`,
+      layoutTitle: `Luồng đi & Luồng về: ${flow.name}`,
       nodes,
       edges,
       responsePathOrder: ['controller', 'gateway', 'frontend'],
@@ -536,37 +946,42 @@ export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec 
   const hasParamsDto = Object.keys(flow.defaultQueryParams || {}).length > 0;
   const queryNodes: DiagramNodeConfig[] = [
     { id: 'frontend', title: 'Frontend Client', subtitle: 'React Query Call', x: 45, y: 215 },
-    { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Edge Route', x: 225, y: 155 },
-    { id: 'security', title: 'Security / RBAC', subtitle: flow.requiredRole, x: 405, y: 80 },
+    { id: 'gateway', title: 'API Gateway :8081', subtitle: 'Edge Route', x: 225, y: 160 },
+    { id: 'security', title: 'Security / RBAC', subtitle: flow.requiredRole, x: 405, y: 90 },
     ...(hasParamsDto
-      ? [{ id: 'dto' as const, title: 'Pageable Query DTO', subtitle: 'page, size, filter', x: 585, y: 80 }]
+      ? [{ id: 'dto' as const, title: 'Pageable Query DTO', subtitle: 'page, size, filter', x: 585, y: 85 }]
       : []),
-    { id: 'controller', title: ctrlShort, subtitle: flow.nodeMeta.controllerDetail.slice(0, 26), x: hasParamsDto ? 770 : 600, y: 80 },
-    { id: 'service', title: svcShort, subtitle: flow.nodeMeta.serviceDetail.slice(0, 26), x: 770, y: 225 },
+    { id: 'controller', title: ctrlShort, subtitle: flow.nodeMeta.controllerDetail.slice(0, 26), x: hasParamsDto ? 770 : 600, y: 85 },
+    { id: 'service', title: svcShort, subtitle: flow.nodeMeta.serviceDetail.slice(0, 26), x: 770, y: 230 },
     { id: 'repository', title: repoShort, subtitle: flow.nodeMeta.repositoryDetail.slice(0, 26), x: 955, y: 205 },
     { id: 'postgres', title: 'PostgreSQL :5433', subtitle: dbShort, x: 955, y: 345 },
   ];
 
   const queryEdges: DiagramEdgeConfig[] = [
-    { id: 'e-fg', from: 'frontend', to: 'gateway', label: flow.method, kind: 'http' },
-    { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal' },
+    { id: 'e-fg', from: 'frontend', to: 'gateway', label: `→ Đi: ${flow.method}`, kind: 'http', direction: 'outbound' },
+    { id: 'e-gs', from: 'gateway', to: 'security', kind: 'internal', direction: 'outbound' },
     ...(hasParamsDto
       ? [
-          { id: 'e-sd', from: 'security' as const, to: 'dto' as const, kind: 'internal' as const },
-          { id: 'e-dc', from: 'dto' as const, to: 'controller' as const, kind: 'internal' as const },
+          { id: 'e-sd', from: 'security' as const, to: 'dto' as const, kind: 'internal' as const, direction: 'outbound' as const },
+          { id: 'e-dc', from: 'dto' as const, to: 'controller' as const, kind: 'internal' as const, direction: 'outbound' as const },
         ]
-      : [{ id: 'e-sc', from: 'security' as const, to: 'controller' as const, kind: 'internal' as const }]),
-    { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal' },
-    { id: 'e-sr', from: 'service', to: 'repository', kind: 'internal' },
-    { id: 'e-rp', from: 'repository', to: 'postgres', label: 'SQL SELECT', kind: 'sql' },
-    { id: 'e-res', from: 'controller', to: 'frontend', label: '200 JSON', kind: 'response', dashed: true, curveOffset: -28 },
+      : [{ id: 'e-sc', from: 'security' as const, to: 'controller' as const, kind: 'internal' as const, direction: 'outbound' as const }]),
+    { id: 'e-cs', from: 'controller', to: 'service', kind: 'internal', direction: 'outbound' },
+    { id: 'e-sr', from: 'service', to: 'repository', kind: 'internal', direction: 'outbound' },
+    { id: 'e-rp', from: 'repository', to: 'postgres', label: '→ SQL SELECT', kind: 'sql', direction: 'outbound' },
+    { id: 'e-ret-db', from: 'postgres', to: 'service', label: '← Result Set', kind: 'response', direction: 'return', dashed: true, curveOffset: -52 },
+    { id: 'e-res', from: 'controller', to: 'frontend', label: '← Về: 200 JSON', kind: 'response', direction: 'return', dashed: true, curveOffset: 130 },
   ];
 
   return {
     modelTag: 'READ / QUERY PIPELINE',
-    layoutTitle: `Sơ đồ truy vấn ${ctrlShort} → ${svcShort} → ${repoShort} → PostgreSQL`,
+    layoutTitle: `Luồng đi & Luồng về: ${ctrlShort} → ${svcShort} → ${repoShort} → PostgreSQL`,
     nodes: queryNodes,
     edges: queryEdges,
     responsePathOrder: ['controller', 'gateway', 'frontend'],
   };
+}
+
+export function buildTopologyForFlow(flow: BackendFlowOption): FlowTopologySpec {
+  return applyAutoArchitectureLayout(buildRawTopologyForFlow(flow));
 }
