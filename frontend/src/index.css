@@ -2,95 +2,58 @@
 
 @layer base {
   body {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    background-color: #f0f3fa;
-    color: #1e293b;
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: #f8fafc;
+    color: #0f172a;
     @apply antialiased;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
-
-/* Modern FinTech UI Floating Cards */
-.fintech-card {
+/* Blueprint Fine Graph Paper Grid matching Protocol Explorer */
+.blueprint-grid {
   background-color: #ffffff;
-  border-radius: 1.25rem;
-  border: 1px solid rgba(226, 232, 240, 0.7);
-  box-shadow: 0 4px 20px -2px rgba(30, 41, 59, 0.04), 0 2px 6px -1px rgba(30, 41, 59, 0.02);
+  background-image:
+    linear-gradient(to right, rgba(203, 213, 225, 0.28) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(203, 213, 225, 0.28) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 
-.fintech-card-hover {
-  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-}
-.fintech-card-hover:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 25px -4px rgba(67, 97, 238, 0.08), 0 4px 10px -2px rgba(30, 41, 59, 0.03);
-}
-
-/* Digital Bank Card (Glassmorphic FinTech) */
-.fintech-digital-card {
-  background: linear-gradient(135deg, #4361ee 0%, #3a0ca3 100%);
-  box-shadow: 0 14px 30px -4px rgba(67, 97, 238, 0.35);
-  position: relative;
-  overflow: hidden;
+.blueprint-grid-dark {
+  background-color: #0b1220;
+  background-image:
+    linear-gradient(to right, rgba(51, 65, 85, 0.35) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(51, 65, 85, 0.35) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 
-/* Glassmorphism Action Buttons */
-.fintech-glass-btn {
-  background: rgba(255, 255, 255, 0.18);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  color: #ffffff;
-  transition: all 0.15s ease;
-}
-.fintech-glass-btn:hover {
-  background: rgba(255, 255, 255, 0.28);
-  transform: translateY(-1px);
+/* Animated Packet Flow along SVG paths */
+@keyframes dashMarch {
+  to {
+    stroke-dashoffset: -20;
+  }
 }
 
-/* Primary Action Buttons */
-.fintech-primary-btn {
-  background: #4361ee;
-  color: #ffffff;
-  box-shadow: 0 4px 14px 0 rgba(67, 97, 238, 0.3);
-  transition: all 0.15s ease;
-}
-.fintech-primary-btn:hover {
-  background: #3651d4;
-  box-shadow: 0 6px 18px 0 rgba(67, 97, 238, 0.4);
+.animate-dash-march {
+  stroke-dasharray: 6 4;
+  animation: dashMarch 0.65s linear infinite;
 }
 
-/* Cyan / Teal CTA Pill Button */
-.fintech-cyan-btn {
-  background: linear-gradient(135deg, #06b6d4 0%, #0284c7 100%);
-  color: #ffffff;
-  box-shadow: 0 4px 14px 0 rgba(6, 182, 212, 0.35);
-  transition: all 0.15s ease;
+/* Sharp Technical Thin Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
-.fintech-cyan-btn:hover {
-  opacity: 0.95;
-  box-shadow: 0 6px 18px 0 rgba(6, 182, 212, 0.45);
+::-webkit-scrollbar-track {
+  background: transparent;
 }
-
-/* Highlighted Table Row */
-.fintech-row-selected {
-  background-color: #4361ee !important;
-  color: #ffffff !important;
-  box-shadow: 0 6px 18px -2px rgba(67, 97, 238, 0.32);
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
 }
-
-/* Custom Scrollbar */
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
-
-html {
-  scroll-behavior: smooth;
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
 }
