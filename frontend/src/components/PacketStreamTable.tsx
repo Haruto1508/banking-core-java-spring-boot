@@ -1,6 +1,7 @@
-import React from 'react';
-import { ChevronLeft, PanelBottomClose, Play, Pause, RotateCcw } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronLeft, Code2, FileCode2, PanelBottomClose, Play, Pause, RotateCcw, Terminal, X } from 'lucide-react';
 import type { BackendFlowOption, EdgeKind, NodeId } from '../data/backendFlows';
+import type { ExecutionResult } from './OverviewPanel';
 
 interface PacketStreamTableProps {
   flow: BackendFlowOption;
@@ -15,6 +16,11 @@ interface PacketStreamTableProps {
   onJumpToStep: (idx: number) => void;
   onCollapse?: () => void;
   heightPx?: number;
+  resolvedUrl: string;
+  bodyText: string;
+  authHeaderPreview: string;
+  idempotencyKey: string;
+  executionResult: ExecutionResult | null;
   darkMode: boolean;
 }
 
@@ -52,8 +58,18 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
   onJumpToStep,
   onCollapse,
   heightPx = 240,
+  resolvedUrl,
+  bodyText,
+  authHeaderPreview,
+  idempotencyKey,
+  executionResult,
   darkMode,
 }) => {
+  const [modalStepIdx, setModalStepIdx] = useState<number | null>(null);
+  const inspectedRow =
+    modalStepIdx !== null && modalStepIdx >= 0 && modalStepIdx < flow.steps.length
+      ? flow.steps[modalStepIdx]
+      : null;
   // Compute cumulative time & source/target pairs for each step purely
   const rows = flow.steps.map((step, idx) => {
     const cumulativeMs = flow.steps
@@ -176,7 +192,8 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
               <th className="py-2 px-3 w-36">ĐÍCH</th>
               <th className="py-2 px-3 w-44">FILE / LỚP</th>
               <th className="py-2 px-3">THÔNG TIN XỬ LÝ</th>
-              <th className="py-2 px-3 w-24 text-right">ĐỘ TRỄ</th>
+              <th className="py-2 px-3 w-20 text-right">ĐỘ TRỄ</th>
+              <th className="py-2 px-3 w-24 text-center">CHI TIẾT</th>
             </tr>
           </thead>
           <tbody className={`divide-y font-mono text-[11px] ${darkMode ? 'divide-slate-800' : 'divide-slate-100'}`}>
@@ -186,7 +203,10 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
               return (
                 <tr
                   key={r.stepNumber}
-                  onClick={() => onJumpToStep(r.idx)}
+                  onClick={() => {
+                    onJumpToStep(r.idx);
+                    setModalStepIdx(r.idx);
+                  }}
                   className={`cursor-pointer transition-colors ${
                     isAct
                       ? darkMode
@@ -210,17 +230,137 @@ export const PacketStreamTable: React.FC<PacketStreamTableProps> = ({
                   <td className="py-1.5 px-3 text-[#154296] dark:text-blue-400 truncate max-w-[180px]">
                     {r.filePath.split('/').pop()}
                   </td>
-                  <td className="py-1.5 px-3 font-sans text-xs truncate max-w-[340px]">
+                  <td className="py-1.5 px-3 font-sans text-xs truncate max-w-[300px]">
                     <span className="font-mono text-[10.5px] text-slate-500 mr-1.5">{r.methodSignature}</span>
                     {r.title}
                   </td>
                   <td className="py-1.5 px-3 text-right text-slate-500">{r.durationMs} ms</td>
+                  <td className="py-1.5 px-3 text-center">
+                    <span className="inline-block px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#154296] font-sans text-[10px] font-extrabold hover:bg-blue-100">
+                      Req/Res
+                    </span>
+                  </td>
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
+
+      {/* ── MODAL: STEP REQUEST & RESPONSE INSPECTOR ── */}
+      {inspectedRow && modalStepIdx !== null && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          onClick={() => setModalStepIdx(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-4xl rounded border shadow-2xl overflow-hidden flex flex-col max-h-[85vh] ${
+              darkMode ? 'bg-[#0f172a] border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'
+            }`}
+          >
+            {/* Modal Header */}
+            <div className="px-4 py-3 bg-[#154296] text-white flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold truncate">
+                  Bước {inspectedRow.stepNumber}/{flow.steps.length}: {inspectedRow.title}
+                </div>
+                <div className="text-[11px] font-mono text-blue-200 truncate">
+                  {rows[modalStepIdx]?.source} → {rows[modalStepIdx]?.target} • {inspectedRow.filePath}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalStepIdx(null)}
+                className="p-1 rounded hover:bg-white/20 text-white cursor-pointer shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-4 overflow-y-auto space-y-4 text-xs">
+              {/* Description + Method */}
+              <div className={`p-3 rounded border space-y-1.5 ${darkMode ? 'bg-slate-900 border-slate-700' : 'bg-slate-50 border-slate-200'}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-[#154296] dark:text-blue-400 flex items-center gap-1.5">
+                    <FileCode2 className="h-3.5 w-3.5" />
+                    <span className="font-mono">{inspectedRow.filePath}</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500">Thời gian: ~{inspectedRow.durationMs}ms</span>
+                </div>
+                <div className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300 font-bold">
+                  {inspectedRow.methodSignature}
+                </div>
+                <p className="text-slate-600 dark:text-slate-300">{inspectedRow.description}</p>
+              </div>
+
+              {/* 2-Column Request vs Response Comparison */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* LEFT: REQUEST / INPUT */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase text-amber-600">
+                    <Code2 className="h-3.5 w-3.5" />
+                    <span>Request Đầu Vào (Input)</span>
+                  </div>
+                  <div className="p-2 rounded bg-slate-900 text-amber-300 font-mono text-[11px] break-all">
+                    <span className="font-extrabold text-white mr-1.5">{flow.method}</span>
+                    {resolvedUrl}
+                  </div>
+                  <div className="p-2 rounded border border-slate-200 bg-slate-50 font-mono text-[10.5px] text-slate-700 space-y-0.5">
+                    <div className="truncate">Authorization: {authHeaderPreview}</div>
+                    {flow.defaultHeaders?.['Idempotency-Key'] && (
+                      <div className="truncate">Idempotency-Key: {idempotencyKey}</div>
+                    )}
+                    <div className="truncate">
+                      X-Correlation-Id: {executionResult?.correlationId || 'Auto-assigned'}
+                    </div>
+                  </div>
+                  {inspectedRow.sqlOrOperation ? (
+                    <div>
+                      <div className="text-[10px] font-bold text-slate-400 uppercase mb-1">
+                        Thao tác SQL / Cache / Kafka
+                      </div>
+                      <pre className="p-2.5 rounded bg-slate-900 text-orange-300 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
+                        {inspectedRow.sqlOrOperation}
+                      </pre>
+                    </div>
+                  ) : (
+                    <div>
+                      <div className="text-[10px] font-bold text-slate-400 uppercase mb-1">Request Body JSON</div>
+                      <pre className="p-2.5 rounded bg-slate-900 text-emerald-300 font-mono text-[11px] overflow-auto max-h-48">
+                        {flow.method === 'GET' && !bodyText ? '// HTTP GET (No Body)' : bodyText || '{}'}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+
+                {/* RIGHT: RESPONSE / OUTPUT */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase text-emerald-600">
+                      <Terminal className="h-3.5 w-3.5" />
+                      <span>Response Đầu Ra (Output)</span>
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-extrabold ${
+                        (executionResult?.status ?? flow.simulatedResponse.status) < 400
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-rose-100 text-rose-800'
+                      }`}
+                    >
+                      HTTP {executionResult?.status ?? flow.simulatedResponse.status} ({executionResult ? executionResult.mode.toUpperCase() : 'MÔ PHỎNG'})
+                    </span>
+                  </div>
+                  <pre className="p-3 rounded bg-slate-900 text-emerald-300 font-mono text-[11px] overflow-auto max-h-64 border border-slate-800">
+                    {JSON.stringify(executionResult?.data ?? flow.simulatedResponse.body, null, 2)}
+                  </pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

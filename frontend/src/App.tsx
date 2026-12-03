@@ -674,6 +674,16 @@ export function App() {
                 onSelectNode={(id) => setSelectedNodeId(id)}
                 onJumpToStep={handleJumpToStep}
                 executionStatus={executionStatus}
+                executionResult={executionResult}
+                resolvedUrl={resolvedUrl}
+                bodyText={bodyText}
+                authHeaderPreview={
+                  actorSession
+                    ? `Bearer ${actorSession.token.slice(0, 22)}... (${actorSession.role})`
+                    : 'None (Anonymous)'
+                }
+                idempotencyKey={idempotencyKey}
+                onExecute={handleRunFlow}
                 darkMode={darkMode}
                 showSidebar={showSidebar}
                 onOpenSidebar={() => setShowSidebar(true)}
@@ -771,6 +781,15 @@ export function App() {
               onJumpToStep={handleJumpToStep}
               onCollapse={() => setShowPacketStream(false)}
               heightPx={packetHeight}
+              resolvedUrl={resolvedUrl}
+              bodyText={bodyText}
+              authHeaderPreview={
+                actorSession
+                  ? `Bearer ${actorSession.token.slice(0, 22)}... (${actorSession.role})`
+                  : 'None (Anonymous)'
+              }
+              idempotencyKey={idempotencyKey}
+              executionResult={executionResult}
               darkMode={darkMode}
             />
           )}

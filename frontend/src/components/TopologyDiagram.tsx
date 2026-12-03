@@ -12,11 +12,14 @@ import {
   Minimize2,
   Move,
   Network,
+  Send,
+  Terminal,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import type { BackendFlowOption, EdgeId, EdgeKind, FlowStep, NodeId } from '../data/backendFlows';
+import type { ExecutionResult } from './OverviewPanel';
 
 interface TopologyDiagramProps {
   flow: BackendFlowOption;
@@ -25,6 +28,12 @@ interface TopologyDiagramProps {
   onSelectNode: (nodeId: NodeId) => void;
   onJumpToStep: (idx: number) => void;
   executionStatus: 'idle' | 'running' | 'success' | 'error';
+  executionResult: ExecutionResult | null;
+  resolvedUrl: string;
+  bodyText: string;
+  authHeaderPreview: string;
+  idempotencyKey: string;
+  onExecute: () => void;
   darkMode: boolean;
   showSidebar: boolean;
   onOpenSidebar: () => void;
@@ -180,6 +189,12 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   onSelectNode,
   onJumpToStep,
   executionStatus,
+  executionResult,
+  resolvedUrl,
+  bodyText,
+  authHeaderPreview,
+  idempotencyKey,
+  onExecute,
   darkMode,
   showSidebar,
   onOpenSidebar,
@@ -201,6 +216,7 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
   const [stationPos, setStationPos] = useState<Record<IsoStationId, { x: number; y: number }>>(DEFAULT_STATION_POS);
   const [draggingStation, setDraggingStation] = useState<IsoStationId | null>(null);
   const [inspectedStation, setInspectedStation] = useState<IsoStationId | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<'steps' | 'request' | 'response'>('steps');
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const panRef = useRef<{
@@ -801,17 +817,18 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
             </svg>
           </div>
 
-          {/* ── INTERACTIVE ITEM PROCESSING INSPECTOR CARD (Click any Item to view details) ── */}
+          {/* ── INTERACTIVE ITEM PROCESSING + REQUEST / RESPONSE INSPECTOR CARD ── */}
           {inspectedStation && inspectedMeta && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
-              className={`absolute top-2.5 left-3 z-30 w-80 max-w-[92%] max-h-[82%] flex flex-col rounded border shadow-lg overflow-hidden ${
+              className={`absolute top-2.5 left-3 z-30 w-96 max-w-[94%] max-h-[85%] flex flex-col rounded border shadow-xl overflow-hidden ${
                 darkMode
                   ? 'bg-[#0f172a]/95 border-blue-500/60 text-slate-100'
-                  : 'bg-white/95 border-blue-400 text-slate-800 backdrop-blur-xs'
+                  : 'bg-white/98 border-blue-400 text-slate-800 backdrop-blur-xs'
               }`}
             >
+              {/* Card Header */}
               <div className="px-3 py-2 bg-[#154296] text-white flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-xs font-extrabold truncate">{inspectedMeta.title}</div>
@@ -827,74 +844,231 @@ export const TopologyDiagram: React.FC<TopologyDiagramProps> = ({
                 </button>
               </div>
 
-              <div className="p-3 overflow-y-auto space-y-2.5 text-xs">
-                <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-                  {inspectedMeta.roleDesc}
-                </p>
+              {/* 3 Tabs inside Item Card: Chi tiết Xử lý | Request | Response */}
+              <div
+                className={`px-2 py-1.5 border-b flex items-center gap-1 ${
+                  darkMode ? 'bg-slate-900 border-slate-700' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab('steps')}
+                  className={`px-2.5 py-1 rounded text-[10px] font-extrabold uppercase cursor-pointer transition-colors ${
+                    inspectorTab === 'steps'
+                      ? 'bg-[#154296] text-white'
+                      : 'text-slate-600 hover:bg-slate-200/70'
+                  }`}
+                >
+                  Chi tiết xử lý ({inspectedSteps.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab('request')}
+                  className={`px-2.5 py-1 rounded text-[10px] font-extrabold uppercase cursor-pointer transition-colors ${
+                    inspectorTab === 'request'
+                      ? 'bg-amber-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-200/70'
+                  }`}
+                >
+                  Request
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab('response')}
+                  className={`px-2.5 py-1 rounded text-[10px] font-extrabold uppercase cursor-pointer transition-colors flex items-center gap-1 ${
+                    inspectorTab === 'response'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-200/70'
+                  }`}
+                >
+                  <span>Response</span>
+                  {executionResult && (
+                    <span className="px-1 rounded bg-white/25 font-mono text-[9px]">
+                      {executionResult.status}
+                    </span>
+                  )}
+                </button>
+              </div>
 
-                {inspectedStation === 'postgres' && (
-                  <div className="space-y-1">
-                    <div className="text-[10px] font-extrabold uppercase text-orange-600 flex items-center gap-1">
-                      <Database className="h-3 w-3" />
-                      <span>Bảng SQL liên quan</span>
+              {/* Tab Content */}
+              <div className="p-3 overflow-y-auto space-y-2.5 text-xs">
+                {inspectorTab === 'steps' && (
+                  <>
+                    <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                      {inspectedMeta.roleDesc}
+                    </p>
+
+                    {inspectedStation === 'postgres' && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-extrabold uppercase text-orange-600 flex items-center gap-1">
+                          <Database className="h-3 w-3" />
+                          <span>Bảng SQL liên quan</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {flow.nodeMeta.dbTables.map((tbl) => (
+                            <span
+                              key={tbl}
+                              className="px-1.5 py-0.5 rounded bg-orange-50 border border-orange-200 text-orange-800 font-mono text-[10px] font-bold"
+                            >
+                              {tbl}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-extrabold uppercase text-slate-400 flex items-center gap-1">
+                        <Code2 className="h-3 w-3 text-blue-600" />
+                        <span>Các bước xử lý tại đây</span>
+                      </div>
+
+                      {inspectedSteps.length === 0 ? (
+                        <div className="text-[11px] italic text-slate-400 bg-slate-50 dark:bg-slate-800/60 p-2 rounded border border-slate-200 dark:border-slate-700">
+                          Item này không tham gia trực tiếp trong luồng API đang chọn ({flow.method} {flow.endpointTemplate}).
+                        </div>
+                      ) : (
+                        inspectedSteps.map((st) => (
+                          <button
+                            key={st.stepNumber}
+                            type="button"
+                            onClick={() => onJumpToStep(st.idx)}
+                            className={`w-full text-left p-2 rounded border transition-colors cursor-pointer space-y-1 ${
+                              st.idx === currentStepIndex
+                                ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60'
+                                : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-extrabold text-[#154296] dark:text-blue-400">
+                                Bước {st.stepNumber}: {st.title}
+                              </span>
+                              <span className="text-[9.5px] font-mono text-slate-400">~{st.durationMs}ms</span>
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-700 dark:text-slate-300 flex items-start gap-1 break-all">
+                              <FileCode2 className="h-3 w-3 text-cyan-600 shrink-0 mt-0.5" />
+                              <span>{st.filePath}</span>
+                            </div>
+                            <div className="text-[10px] font-mono bg-slate-900 text-emerald-300 px-1.5 py-1 rounded break-all">
+                              {st.methodSignature}
+                            </div>
+                            {st.sqlOrOperation && (
+                              <div className="text-[9.5px] font-mono bg-amber-50 border border-amber-200 text-amber-900 px-1.5 py-1 rounded break-all">
+                                {st.sqlOrOperation}
+                              </div>
+                            )}
+                          </button>
+                        ))
+                      )}
                     </div>
-                    <div className="flex flex-wrap gap-1">
-                      {flow.nodeMeta.dbTables.map((tbl) => (
-                        <span
-                          key={tbl}
-                          className="px-1.5 py-0.5 rounded bg-orange-50 border border-orange-200 text-orange-800 font-mono text-[10px] font-bold"
-                        >
-                          {tbl}
-                        </span>
-                      ))}
+                  </>
+                )}
+
+                {inspectorTab === 'request' && (
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                        Endpoint &amp; Method
+                      </div>
+                      <div className="p-2 rounded bg-slate-900 text-amber-300 font-mono text-[10.5px] break-all">
+                        <span className="font-extrabold text-white mr-1.5">{flow.method}</span>
+                        {resolvedUrl}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                        Request Headers
+                      </div>
+                      <div className="p-2 rounded border border-slate-200 bg-slate-50 font-mono text-[10px] text-slate-700 space-y-0.5">
+                        <div className="truncate">
+                          <span className="text-slate-400">Authorization:</span> {authHeaderPreview}
+                        </div>
+                        <div className="truncate">
+                          <span className="text-slate-400">X-Correlation-Id:</span>{' '}
+                          {executionResult?.correlationId || 'Auto-generated by Gateway'}
+                        </div>
+                        {flow.defaultHeaders?.['Idempotency-Key'] && (
+                          <div className="truncate">
+                            <span className="text-slate-400">Idempotency-Key:</span> {idempotencyKey}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                        {inspectedStation === 'postgres'
+                          ? 'SQL Queries thực thi xuống Database'
+                          : 'JSON Body / Đầu vào xử lý'}
+                      </div>
+                      {inspectedStation === 'postgres' ? (
+                        <pre className="p-2 rounded bg-slate-900 text-orange-300 font-mono text-[10px] overflow-x-auto max-h-40 whitespace-pre-wrap">
+                          {inspectedSteps
+                            .map((s) => s.sqlOrOperation)
+                            .filter(Boolean)
+                            .join('\n\n') ||
+                            flow.steps
+                              .map((s) => s.sqlOrOperation)
+                              .filter(Boolean)
+                              .join('\n\n') ||
+                            '-- Không có truy vấn SQL trực tiếp'}
+                        </pre>
+                      ) : flow.method === 'GET' && !bodyText ? (
+                        <div className="p-2 rounded bg-slate-50 border border-slate-200 font-mono text-[10.5px] text-slate-500 italic">
+                          GET request không có Body JSON (truyền qua URL / Query Params).
+                        </div>
+                      ) : (
+                        <pre className="p-2 rounded bg-slate-900 text-emerald-300 font-mono text-[10px] overflow-x-auto max-h-40">
+                          {bodyText || '{}'}
+                        </pre>
+                      )}
                     </div>
                   </div>
                 )}
 
-                <div className="space-y-1.5">
-                  <div className="text-[10px] font-extrabold uppercase text-slate-400 flex items-center gap-1">
-                    <Code2 className="h-3 w-3 text-blue-600" />
-                    <span>Các bước xử lý tại đây ({inspectedSteps.length})</span>
-                  </div>
-
-                  {inspectedSteps.length === 0 ? (
-                    <div className="text-[11px] italic text-slate-400 bg-slate-50 dark:bg-slate-800/60 p-2 rounded border border-slate-200 dark:border-slate-700">
-                      Item này không tham gia trực tiếp trong luồng API đang chọn ({flow.method} {flow.endpointTemplate}).
+                {inspectorTab === 'response' && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Terminal className="h-3.5 w-3.5 text-emerald-600" />
+                        <span
+                          className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-extrabold ${
+                            (executionResult?.status ?? flow.simulatedResponse.status) < 400
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          HTTP {executionResult?.status ?? flow.simulatedResponse.status}
+                        </span>
+                        <span className="text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                          {executionResult ? executionResult.mode.toUpperCase() : 'MẪU MÔ PHỎNG'}
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-mono text-slate-500">
+                        {executionResult ? `${executionResult.durationMs}ms` : `~${flow.steps.reduce((a, s) => a + s.durationMs, 0)}ms`}
+                      </span>
                     </div>
-                  ) : (
-                    inspectedSteps.map((st) => (
-                      <button
-                        key={st.stepNumber}
-                        type="button"
-                        onClick={() => onJumpToStep(st.idx)}
-                        className={`w-full text-left p-2 rounded border transition-colors cursor-pointer space-y-1 ${
-                          st.idx === currentStepIndex
-                            ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60'
-                            : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] font-extrabold text-[#154296] dark:text-blue-400">
-                            Bước {st.stepNumber}: {st.title}
-                          </span>
-                          <span className="text-[9.5px] font-mono text-slate-400">~{st.durationMs}ms</span>
-                        </div>
-                        <div className="text-[10px] font-mono text-slate-700 dark:text-slate-300 flex items-start gap-1 break-all">
-                          <FileCode2 className="h-3 w-3 text-cyan-600 shrink-0 mt-0.5" />
-                          <span>{st.filePath}</span>
-                        </div>
-                        <div className="text-[10px] font-mono bg-slate-900 text-emerald-300 px-1.5 py-1 rounded break-all">
-                          {st.methodSignature}
-                        </div>
-                        {st.sqlOrOperation && (
-                          <div className="text-[9.5px] font-mono bg-amber-50 border border-amber-200 text-amber-900 px-1.5 py-1 rounded break-all">
-                            {st.sqlOrOperation}
-                          </div>
-                        )}
-                      </button>
-                    ))
-                  )}
-                </div>
+
+                    <pre className="p-2.5 rounded bg-slate-900 text-emerald-300 font-mono text-[10px] overflow-auto max-h-44">
+                      {JSON.stringify(executionResult?.data ?? flow.simulatedResponse.body, null, 2)}
+                    </pre>
+
+                    <button
+                      type="button"
+                      onClick={onExecute}
+                      disabled={executionStatus === 'running'}
+                      className="w-full py-1.5 rounded bg-[#154296] hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-extrabold uppercase flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Send className="h-3 w-3" />
+                      <span>
+                        {executionStatus === 'running'
+                          ? 'Đang gửi Request...'
+                          : 'Gửi Request & Cập nhật Response'}
+                      </span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
